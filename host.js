@@ -1,8 +1,131 @@
 import { randomUUID } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { NotebookError, openNotebook } from './store.js'
+import { NotebookError, openNotebook, sanitizeSvg } from './store.js'
+
+let sharpLoader
+function getSharp() {
+  if (sharpLoader !== undefined) return sharpLoader
+  const candidates = [process.argv[1], import.meta.url].filter(Boolean)
+  for (const base of candidates) {
+    try {
+      const req = createRequire(base)
+      sharpLoader = req('sharp')
+      return sharpLoader
+    } catch {}
+  }
+  sharpLoader = null
+  return null
+}
+
+function escapeXml(text) {
+  return String(text ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' }[ch]))
+}
+
+async function renderCropPreview(photoBuffer, imgW, imgH, crops) {
+  const sharp = getSharp()
+  if (!sharp || !imgW || !imgH || !crops.length) return null
+  const panelW = 720
+  const leftMargin = 58
+  const topMargin = 44
+  const rightMargin = 20
+  const bottomMargin = 16
+  const totalW = leftMargin + panelW + rightMargin
+  const panels = []
+  let totalH = 8
+
+  for (const item of crops.slice(0, 8)) {
+    const norm = toNormalizedBox(item.box, { pad: false })
+    if (!Array.isArray(norm) || norm.length !== 4) continue
+    const bx1 = Math.round(norm[0] * 1000)
+    const by1 = Math.round(norm[1] * 1000)
+    const bx2 = Math.round((norm[0] + norm[2]) * 1000)
+    const by2 = Math.round((norm[1] + norm[3]) * 1000)
+    // Generous local context window so even a blind 15% vertical drift on the first guess keeps the full figure visible in ONE preview call
+    const ctxX1 = Math.max(0, Math.floor((bx1 - 120) / 10) * 10)
+    const ctxX2 = Math.min(1000, Math.ceil((bx2 + 120) / 10) * 10)
+    const ctxY1 = Math.max(0, Math.floor((by1 - 160) / 10) * 10)
+    const ctxY2 = Math.min(1000, Math.ceil((by2 + 180) / 10) * 10)
+    const exLeft = Math.max(0, Math.floor((ctxX1 / 1000) * imgW))
+    const exTop = Math.max(0, Math.floor((ctxY1 / 1000) * imgH))
+    const exW = Math.max(2, Math.min(imgW - exLeft, Math.ceil(((ctxX2 - ctxX1) / 1000) * imgW)))
+    const exH = Math.max(2, Math.min(imgH - exTop, Math.ceil(((ctxY2 - ctxY1) / 1000) * imgH)))
+    const panelH = Math.max(100, Math.min(620, Math.round(panelW * (exH / exW))))
+    const cropImg = await sharp(photoBuffer)
+      .extract({ left: exLeft, top: exTop, width: exW, height: exH })
+      .resize(panelW, panelH, { fit: 'fill' })
+      .png()
+      .toBuffer()
+
+    const mapX = g => leftMargin + ((g - ctxX1) / Math.max(1, ctxX2 - ctxX1)) * panelW
+    const mapY = g => topMargin + ((g - ctxY1) / Math.max(1, ctxY2 - ctxY1)) * panelH
+    const rx = mapX(bx1), ry = mapY(by1), rw = Math.max(2, mapX(bx2) - rx), rh = Math.max(2, mapY(by2) - ry)
+    const svgParts = []
+    const cardH = topMargin + panelH + bottomMargin
+    svgParts.push(`<rect x="0" y="0" width="${totalW}" height="${cardH}" fill="#ffffff"/>`)
+    svgParts.push(`<text x="${leftMargin}" y="16" font-family="sans-serif" font-size="13" font-weight="700" fill="#1e293b">${escapeXml(item.label)} · 当前红框 [${bx1}, ${by1}, ${bx2}, ${by2}]</text>`)
+    // External top X ruler (major 50-unit labels + 25-unit minor guide lines)
+    for (let gx = Math.ceil(ctxX1 / 25) * 25; gx <= ctxX2; gx += 25) {
+      const px = mapX(gx).toFixed(1)
+      const major = gx % 50 === 0
+      svgParts.push(`<line x1="${px}" y1="${topMargin - (major ? 6 : 3)}" x2="${px}" y2="${topMargin}" stroke="#2563eb" stroke-width="${major ? 1.2 : 0.9}"/>`)
+      svgParts.push(`<line x1="${px}" y1="${topMargin}" x2="${px}" y2="${topMargin + panelH}" stroke="#2563eb" stroke-opacity="${major ? 0.16 : 0.08}" stroke-width="1"/>`)
+      if (major) svgParts.push(`<text x="${px}" y="${topMargin - 8}" font-family="sans-serif" font-size="11" font-weight="700" text-anchor="middle" fill="#1d4ed8">${gx}</text>`)
+    }
+    // External left Y ruler (always 20-unit crisp ticks & labels so vertical reading is within ±10 units)
+    for (let gy = Math.ceil(ctxY1 / 20) * 20; gy <= ctxY2; gy += 20) {
+      const py = mapY(gy).toFixed(1)
+      const major = gy % 40 === 0
+      svgParts.push(`<line x1="${leftMargin - (major ? 6 : 4)}" y1="${py}" x2="${leftMargin}" y2="${py}" stroke="#2563eb" stroke-width="${major ? 1.2 : 0.9}"/>`)
+      svgParts.push(`<line x1="${leftMargin}" y1="${py}" x2="${leftMargin + panelW}" y2="${py}" stroke="#2563eb" stroke-opacity="${major ? 0.18 : 0.10}" stroke-width="1"/>`)
+      svgParts.push(`<text x="${leftMargin - 8}" y="${(Number(py) + 3.5).toFixed(1)}" font-family="sans-serif" font-size="10.5" font-weight="${major ? 700 : 500}" text-anchor="end" fill="#1d4ed8">${gy}</text>`)
+    }
+    // Border around photo panel + crisp red box showing AI's proposed crop
+    svgParts.push(`<rect x="${leftMargin}" y="${topMargin}" width="${panelW}" height="${panelH}" fill="none" stroke="#cbd5e1" stroke-width="1"/>`)
+    svgParts.push(`<rect x="${rx.toFixed(1)}" y="${ry.toFixed(1)}" width="${rw.toFixed(1)}" height="${rh.toFixed(1)}" fill="none" stroke="#dc2626" stroke-width="2.5"/>`)
+
+    const overlaySvg = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${totalW}" height="${cardH}">${svgParts.join('')}</svg>`)
+    const panelBuf = await sharp({
+      create: { width: totalW, height: cardH, channels: 4, background: { r: 255, g: 255, b: 255, alpha: 1 } },
+    })
+      .composite([
+        { input: overlaySvg, top: 0, left: 0 },
+        { input: cropImg, top: topMargin, left: leftMargin },
+        {
+          input: Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${totalW}" height="${cardH}">
+            ${svgParts.filter(s => s.includes('stroke-opacity') || s.includes('stroke="#dc2626"') || s.includes('stroke="#cbd5e1"')).join('')}
+          </svg>`),
+          top: 0, left: 0,
+        },
+      ])
+      .png()
+      .toBuffer()
+
+    panels.push({ input: panelBuf, top: totalH, left: 0, height: cardH })
+    totalH += cardH + 10
+  }
+
+  if (!panels.length) return null
+  return await sharp({
+    create: { width: totalW, height: totalH, channels: 3, background: { r: 248, g: 250, b: 252 } },
+  })
+    .composite(panels.map(({ input, top, left }) => ({ input, top, left })))
+    .jpeg({ quality: 86 })
+    .toBuffer()
+}
+
+async function renderSvgPreview(svgRaw) {
+  const sharp = getSharp()
+  if (!sharp) return null
+  const cleanSvg = sanitizeSvg(svgRaw)
+  return await sharp(Buffer.from(cleanSvg, 'utf8'), { density: 180 })
+    .resize({ width: 560, height: 420, fit: 'inside', withoutEnlargement: false })
+    .flatten({ background: { r: 255, g: 255, b: 255 } })
+    .jpeg({ quality: 88 })
+    .toBuffer()
+}
 
 export const name = 'question-bank'
 export const inject = ['tools', 'attachments', 'webServer']
@@ -13,7 +136,7 @@ const int = description => ({ type: 'integer', description })
 const boolean = description => ({ type: 'boolean', description })
 const array = (items, description) => ({ type: 'array', items, description })
 const object = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false })
-const rect = array({ type: 'number' }, '四个 0–1000 整数坐标：[左x1, 上y1, 右x2, 下y2]（直接对照图片上的 0–1000 蓝色刻度线读取，切勿用像素尺寸换算；宁松勿紧）。若已通过 figureIds 指定红框编号则无需填写。')
+const rect = array({ type: 'number' }, '四个 0–1000 整数坐标：[左x1, 上y1, 右x2, 下y2]（整张图左上角为 0,0，右下角为 1000,1000；严禁按像素尺寸换算）。对于带图题，先用 qbank_preview_crop 核对红框并修正后再写入。')
 
 export function toNormalizedBox(value, { pad = false } = {}) {
   if (!Array.isArray(value) || value.length !== 4 || value.some(n => !Number.isFinite(n))) return value
@@ -37,7 +160,16 @@ export function toNormalizedBox(value, { pad = false } = {}) {
     height = d
   }
   if (width <= 0 || height <= 0) return value
-  if (pad) {
+  if (pad === 'tight') {
+    const padX = 0.005
+    const padY = 0
+    const right = Math.min(1, left + width + padX)
+    const bottom = Math.min(1, top + height + padY)
+    left = Math.max(0, left - padX)
+    top = Math.max(0, top - padY)
+    width = Math.max(0.01, right - left)
+    height = Math.max(0.01, bottom - top)
+  } else if (pad) {
     const padX = Math.max(0.018, width * 0.05)
     const padY = Math.max(0.014, height * 0.08)
     const right = Math.min(1, left + width + padX)
@@ -68,9 +200,8 @@ const questionInput = object({
   stem: str('忠实转录原始印刷题干和选项，忽略学生手写笔迹与批改。公式用 $…$ 或 $$…$$。看不清用【待核对】标出。'),
   image: int('题目所用图片，以所选用户消息里的图片顺序从 1 开始。单图默认 1。'),
   region: rect,
-  figureIds: array(str('图片上红色候选框编号，如 F1、F2'), '优先使用！当图片上已有红色候选框 F1/F2… 准确包住本题配图时，直接填入对应编号（如 ["F1"]）即可像素级精准裁图，无需手填 figures。纯文字题不要填。'),
-  figures: array(rect, '仅当题目含图形且图片上没有对应红框（或红框遗漏/不全）时手动填写 0–1000 坐标；已填 figureIds 时无需重复填；纯文字题不要填。'),
-  diagrams: array(diagramInput, '当原题图形存在学生手绘辅助线、涂鸦注释或严重倾斜反光时，用标准 SVG 代码重绘的纯净矢量原图。原图干净清晰时可省略。'),
+  figures: array(rect, '仅当题目本身含图形且原图干净清晰（不需要 SVG 重绘）时填写；务必先用 qbank_preview_crop 核对红框后再提交最终坐标。纯文字题或已用 diagrams 重绘矢量图的题请留空，不要重复填。'),
+  diagrams: array(diagramInput, '仅当原题图形存在学生手绘辅助线、手写涂鸦或严重倾斜反光时，用标准 SVG 代码重绘纯净矢量原图（此时 figures 留空）。原图干净清晰时请省略 diagrams，只用 figures 精准裁图。'),
   tags: array(str('知识点'), '只在收录偏好开启或老师本次要求时填写。'),
   answer: str('参考答案，只在偏好开启或老师本次要求时填写。'),
   analysis: str('参考解析，只在偏好开启或老师本次要求时填写。'),
@@ -95,13 +226,13 @@ function directMessages(session) {
   return messages
 }
 
-function registerTools(ctx, store, cleanPhotos) {
-  const register = (toolName, description, parameters, schema, execute, present) => ctx.tools.register({
+function registerTools(ctx, store, previewedSessions) {
+  const register = (toolName, description, parameters, schema, execute, present, customRender) => ctx.tools.register({
     name: toolName, description, parameters,
     execute,
     output: {
       schema,
-      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+      render: customRender ?? ((_args, value) => [{ type: 'text', text: JSON.stringify(value) }]),
       ...(present ? { presentationMeta: (_args, value) => ({ questions: value }) } : {}),
     },
   })
@@ -110,18 +241,92 @@ function registerTools(ctx, store, cleanPhotos) {
     '操作题库登记前先调用。返回现有教学目录（学科/教材/章节及 ID）、各章节题量、录题偏好及当前会话最近用户图片的消息序号。所有会话均可使用题库登记工具。',
     object({}), { type: 'string' }, (_args, exec) => {
       const overview = store.overview()
-      const cleanEntry = cleanPhotos?.get(exec.agent.session.id)
       const images = directMessages(exec.agent.session).filter(message => message.images.length).map(message => ({
         message: message.seq,
-        images: message.images.map(({ name, width, height }, index) => ({
+        images: message.images.map(({ name }, index) => ({
           index: index + 1,
           name: name ?? '',
-          // When normalized 0-1000 ruler / SoM boxes are active on image 1, expose 1000x1000 coordinate space so models never mis-divide internal resized pixels by raw pixel dimensions
-          ...(index === 0 && cleanEntry ? { coordinateScale: 1000, detectedFigures: [...cleanEntry.detectedFigures.keys()] } : { width, height }),
+          coordinateScale: 1000,
         })),
       }))
       return JSON.stringify({ ...overview, images })
     })
+
+  register('qbank_preview_crop',
+    '两步精准裁图工具（带图题在调用 qbank_save 前必调！）。传入你初步估计的 0–1000 坐标红框，工具会在放大后的局部原图上画出红框并在外部白边标出精确的 20 格全图 0–1000 坐标刻度返回给你目视核对。请把整张试卷中所有需要裁图的题目合并在一次调用中提交以节省 token。',
+    object({
+      message: int('图片所在的用户消息序号；省略时用最近的用户图片消息。'),
+      image: int('图片序号，从 1 开始，单图默认 1。'),
+      crops: array(object({
+        label: str('题号或标识，例如 第3题、第6题'),
+        box: rect,
+      }, ['label', 'box']), '需要核对红框位置的附图列表（1–8 个）。'),
+    }, ['crops']),
+    object({
+      summary: str('预览结果说明'),
+      attachment: { type: 'object', additionalProperties: true },
+    }, ['summary']),
+    async (args, exec) => {
+      const session = exec.agent.session
+      const messages = directMessages(session)
+      const latest = messages.find(m => m.images.length) ?? messages[0]
+      const message = args.message === undefined ? latest : messages.find(c => c.seq === args.message)
+      if (!message || !message.images.length) throw new NotebookError('当前会话中没有可预览裁剪的图片。')
+      const idx = args.image ?? 1
+      const ref = message.images[idx - 1]
+      if (!ref) throw new NotebookError('找不到指定的图片序号。')
+      if (!Array.isArray(args.crops) || !args.crops.length) throw new NotebookError('请至少传入一个待核对的红框区域。')
+      const read = await ctx.attachments.readImage(ref, exec.signal)
+      const previewBuf = await renderCropPreview(read.data, read.ref.width, read.ref.height, args.crops)
+      if (!previewBuf) {
+        return { summary: '当前环境不支持本地裁图预览，请直接提交合理的 0–1000 坐标。' }
+      }
+      const savedRef = await ctx.attachments.saveImage({
+        mediaType: 'image/jpeg',
+        data: previewBuf,
+        name: 'crop-preview.jpg',
+      })
+      previewedSessions?.add(session.id)
+      return {
+        summary: '已生成局部放大红框预览图：红框代表你刚才给出的坐标，白色外框的蓝色刻度为原图 0–1000 真实全局坐标（左轴每 20 格、上轴每 25/50 格）。请直接对照外框蓝色刻度读出完整包住图形且不含上方题干和下方选项的精确 [左x1, 上y1, 右x2, 下y2]，紧贴图形外留出约 5–8 格白边即可，然后直接调用 qbank_save 保存（只要完整图形已出现在预览视野内，直接读刻度提交即可，无需再次预览；仅当图形主体超出当前预览窗口时才再调用 1 次）。',
+        attachment: savedRef,
+      }
+    },
+    false,
+    (_args, value) => [
+      { type: 'text', text: value.summary },
+      ...(value.attachment ? [{ type: 'image', attachment: value.attachment }] : []),
+    ])
+
+  register('qbank_preview_svg',
+    'SVG 重绘自检工具（手动重绘配图并写入 qbank_update_question 前必调！）。将你编写的 SVG 渲染为实际效果图返回给你，请与用户原图逐项比对顶点位置、虚实线、对角线、箭头与字母标注，确认与原图一致后再保存。',
+    object({
+      svg: str('待预览核对的完整 <svg>…</svg> 代码'),
+    }, ['svg']),
+    object({
+      summary: str('预览结果说明'),
+      attachment: { type: 'object', additionalProperties: true },
+    }, ['summary']),
+    async args => {
+      const previewBuf = await renderSvgPreview(args.svg)
+      if (!previewBuf) {
+        return { summary: '当前环境不支持 SVG 渲染预览，请仔细检查坐标与虚实线后再保存。' }
+      }
+      const savedRef = await ctx.attachments.saveImage({
+        mediaType: 'image/jpeg',
+        data: previewBuf,
+        name: 'svg-preview.jpg',
+      })
+      return {
+        summary: '已渲染出你编写的 SVG 实际效果图（见附图）。请与原图逐项比对：1）各顶点字母（如 P/A/B/C/D）的相对方位与立体透视是否与原图一致；2）虚线（被遮挡棱/辅助线）与实线是否与原图完全吻合；3）是否漏画对角线、刻度、箭头或条件标注；4）文字是否重叠或裁切。若有出入请修正 SVG 后再调用 qbank_update_question（最多复核 1 次），完全吻合则直接保存。',
+        attachment: savedRef,
+      }
+    },
+    false,
+    (_args, value) => [
+      { type: 'text', text: value.summary },
+      ...(value.attachment ? [{ type: 'image', attachment: value.attachment }] : []),
+    ])
 
   register('qbank_manage_folders',
     '在题库登记中批量创建、添加或重命名教学目录（学科 → 教材 → 章节）。支持用户在任何会话里用口语描述来快速建目录。',
@@ -200,9 +405,7 @@ function registerTools(ctx, store, cleanPhotos) {
         throw new NotebookError('每次可收录 1–30 道题。')
       }
       const photos = new Map()
-      const cleanEntry = cleanPhotos?.get(session.id)
-      const cleanSessionPhoto = cleanEntry?.photo
-      const detectedMap = cleanEntry?.detectedFigures
+      const wasPreviewed = Boolean(previewedSessions?.has(session.id))
       const questions = []
       for (const question of args.questions) {
         exec.signal.throwIfAborted()
@@ -211,41 +414,21 @@ function registerTools(ctx, store, cleanPhotos) {
           const index = question.image ?? (message.images.length === 1 ? 1 : undefined)
           if (!Number.isInteger(index) || index < 1 || !message.images[index - 1]) throw new NotebookError('请指定每题使用的有效图片序号。')
           if (!photos.has(index)) {
-            if (index === 1 && cleanSessionPhoto) {
-              photos.set(index, cleanSessionPhoto)
-            } else {
-              const result = await ctx.attachments.readImage(message.images[index - 1], exec.signal)
-              photos.set(index, { ...result.ref, data: result.data })
-            }
+            const result = await ctx.attachments.readImage(message.images[index - 1], exec.signal)
+            photos.set(index, { ...result.ref, data: result.data })
           }
           photo = photos.get(index)
         }
         const region = question.region ? toNormalizedBox(question.region, { pad: true }) : undefined
-        const resolvedIdBoxes = []
-        if (Array.isArray(question.figureIds) && detectedMap?.size) {
-          const seenIds = new Set()
-          for (const rawId of question.figureIds) {
-            const key = String(rawId ?? '').trim().toUpperCase()
-            if (!key || seenIds.has(key)) continue
-            const exact = detectedMap.get(key)
-            if (exact) {
-              seenIds.add(key)
-              resolvedIdBoxes.push(exact)
-            }
-          }
-        }
-        const manualBoxes = Array.isArray(question.figures)
-          ? question.figures.map(box => toNormalizedBox(box, { pad: true }))
-          : []
-        // Prefer pixel-exact Set-of-Mark figureIds; fall back to manual boxes only when no figureIds matched
-        const figures = resolvedIdBoxes.length
-          ? resolvedIdBoxes
-          : (manualBoxes.length ? manualBoxes : undefined)
-        const { figureIds: _ignoredIds, ...restQuestion } = question
+        const hasSvgDiagram = Array.isArray(question.diagrams) && question.diagrams.length > 0
+        // Keep SVG redraw and raw crop mutually exclusive so clean crops aren't duplicated by SVGs and dirty SVGs aren't paired with messy crops
+        const figures = !hasSvgDiagram && Array.isArray(question.figures) && question.figures.length
+          ? question.figures.map(box => toNormalizedBox(box, { pad: wasPreviewed ? 'tight' : true }))
+          : undefined
         questions.push({
-          ...restQuestion,
+          ...question,
           ...(region ? { region } : {}),
-          ...(figures ? { figures } : {}),
+          ...(figures ? { figures } : { figures: [] }),
           photo,
           aiAnswer: Boolean(question.answer),
           aiAnalysis: Boolean(question.analysis),
@@ -348,7 +531,7 @@ async function readJson(req, max) {
   }
 }
 
-function registerRoutes(ctx, store, directory, cleanPhotos) {
+function registerRoutes(ctx, store, directory) {
   let workspacePending
   const submitted = new Set()
 
@@ -502,21 +685,6 @@ function registerRoutes(ctx, store, directory, cleanPhotos) {
     }
     const photo = input.photo
     if (!photo || typeof photo.data !== 'string' || !['image/jpeg','image/png','image/webp','image/gif'].includes(photo.mediaType)) throw new NotebookError('请选择作业照片。')
-    const rawMarked = input.markedPhoto ?? input.gridPhoto
-    const markedPhoto = rawMarked && typeof rawMarked.data === 'string' && ['image/jpeg','image/png','image/webp'].includes(rawMarked.mediaType)
-      ? rawMarked
-      : null
-    const detectedFigures = new Map()
-    if (Array.isArray(input.detectedFigures)) {
-      for (const entry of input.detectedFigures.slice(0, 20)) {
-        const fid = String(entry?.id ?? '').trim().toUpperCase()
-        const b = entry?.box
-        if (!/^F\d{1,2}$/.test(fid) || !Array.isArray(b) || b.length !== 4) continue
-        if (b.some(n => !Number.isFinite(n) || n < 0 || n > 1)) continue
-        if (b[2] <= 0 || b[3] <= 0 || b[0] + b[2] > 1.000001 || b[1] + b[3] > 1.000001) continue
-        detectedFigures.set(fid, b)
-      }
-    }
     const numbers = String(input.numbers ?? '').trim()
     if (numbers && !/^\d+(?:[、,，\s]+\d+)*$/.test(numbers)) throw new NotebookError('请用逗号分隔题号，例如 3，5。')
     const note = String(input.note ?? '').trim().slice(0, 1000)
@@ -525,53 +693,36 @@ function registerRoutes(ctx, store, directory, cleanPhotos) {
     const { sessionId } = await controller.create({ workspaceId: workspace.id, agentPreset: 'question-bank-intake' })
     const { agent } = await controller.resolveAgent(sessionId)
     await applySessionModel(agent, preferences)
-    agent.ctx.tools.restrict({ allow: ['qbank_context', 'qbank_check_duplicates', 'qbank_save'] })
+    agent.ctx.tools.restrict({ allow: ['qbank_context', 'qbank_check_duplicates', 'qbank_preview_crop', 'qbank_save'] })
     submitted.add(sessionId)
-    // Stash clean original photo + detected SoM figure boxes so SQLite saves the unmarked original while AI reads the marked copy
-    if (markedPhoto && cleanPhotos) {
-      try {
-        const ref = await ctx.attachments.saveImage({
-          mediaType: photo.mediaType,
-          data: Buffer.from(photo.data, 'base64'),
-          name: photo.name || 'source.png',
-        })
-        const stored = await ctx.attachments.readImage(ref)
-        if (cleanPhotos.size >= 24) cleanPhotos.delete(cleanPhotos.keys().next().value)
-        cleanPhotos.set(sessionId, { photo: { ...stored.ref, data: stored.data }, detectedFigures })
-      } catch {}
-    }
-    const useMarked = Boolean(markedPhoto && cleanPhotos?.has(sessionId))
     const title = (chapter ? chapter.name : 'AI 自动归类') + ' · ' + (numbers ? '第 ' + numbers + ' 题' : '智能录题')
     await controller.rename({ sessionId, title })
     const chapterInstruction = chapter
       ? '目标章节已手动指定为「' + chapter.name + '」，调用 qbank_save 时请传入 chapter="' + chapter.id + '"。'
       : '章节归属由你自动判断：先用 qbank_context 查看现有目录（depth=2 为章节）。若题目明确属于某个现有章节，在对应题目的 chapter 字段填入该章节 id；若现有目录为空或没有对应章节，请务必将顶层和该题的 chapter 均设为 ""（空字符串，存入「未归类」），不要强行归入无关章节。'
-    const redrawEnabled = input.redrawDirtyDiagrams !== undefined ? Boolean(input.redrawDirtyDiagrams) : (preferences.redrawDirtyDiagrams !== false)
-    const detectedList = [...detectedFigures.keys()]
-    const gridHint = useMarked && detectedList.length
-      ? '配图候选红框说明（重要）：所附图片已由程序自动用红色方框标出像素级精准的图形区域（编号：' + detectedList.join('、') + '，红框与编号仅用于定位，不属于原题内容）。当某道题的配图对应某个红框时，请直接在该题的 figureIds 字段填入编号（例如 ["F1"]），不要再手算 figures 坐标！只有在红框遗漏图形或明显不完整时，才用图中 0–1000 蓝色刻度线手动填写 figures（[左x1, 上y1, 右x2, 下y2]，直接读刻度数字，切勿按像素换算）；纯文字题 figureIds 与 figures 均留空。'
-      : (useMarked
-        ? '坐标标尺说明：所附图片边缘叠加了 0–1000 蓝色标尺和每 100 格淡蓝网格线（仅用于定位，不属于原题内容）。填写 region 和 figures 时，请直接读取离图形最近的蓝色刻度数字给出 [左x1, 上y1, 右x2, 下y2]（0–1000 整数，切勿用像素尺寸换算），宁松勿紧。'
-        : '填写 region 和 figures 时，请使用 [左x1, 上y1, 右x2, 下y2]（0–1000 整数），完整包住图形边界，宁松勿紧。')
+    const redrawEnabled = input.redrawDirtyDiagrams !== undefined ? Boolean(input.redrawDirtyDiagrams) : Boolean(preferences.redrawDirtyDiagrams)
+    const cropEnabled = input.figures === true
+    const cropGuide = cropEnabled
+      ? '两步精准裁图（重要）：对包含原题图形且需要裁图的题目，先将所有待裁图形合并调用一次 qbank_preview_crop（传入 0–1000 初步估算坐标 [左x1, 上y1, 右x2, 下y2]，严禁按像素换算），目视检查返回图中的红框与外框 20 格蓝色刻度，直接读出精确坐标（完整包住方框、箭头、回环线和顶点字母，不框进上方题干或下方选项）后写入 qbank_save 的 figures；只要完整图形已在预览图内，看 1 次预览即可直接保存，无需重复预览。纯文字题不要调用 qbank_preview_crop，也不要填 figures。'
+      : '本次无需框选附图，所有题目的 figures 均留空。'
     const diagramInstruction = redrawEnabled
-      ? '图形净化兜底：如果题目带几何图、数轴、函数图、流程图或表格，且原图存在【拍照倾斜、学生手绘辅助线、手写标注/涂鸦或重影反光】，请保留原图来源的同时，用清晰规范的矢量 SVG 代码在 diagrams 字段中重绘一版去除手写笔迹与学生辅助线的纯净原题图形（白底黑线、明确 viewBox、规范字母标注，并在 reason 说明重绘原因，review 提醒老师核对重绘图）；若原图本身干净端正，仅用 figures 框选即可。纯文字题 figures 与 diagrams 均留空。'
-      : '仅当题目本身含几何图/数轴/函数图/流程图/表格时填写 figures 区域，纯文字题 figures 留空。'
+      ? '配图二选一原则（严格审慎）：只要原题图形本身清晰可读（哪怕略有灰底或轻微倾斜），一律【只用 figures 原图精裁】，绝不要擅自生成 diagrams SVG；尤其禁止对立体几何（四棱锥/棱柱等）或复杂图形盲画 SVG。仅当简单平面几何/数轴/流程图被学生红笔涂鸦或手绘辅助线严重遮挡无法直接裁切时，才在 diagrams 中生成干净的白底黑线 SVG（此时 figures 留空）。纯文字题两者均留空。'
+      : '本次不进行矢量重绘：请勿填写 diagrams 字段，带图题仅使用 figures 原图精裁；纯文字题 figures 与 diagrams 均留空。'
     const prompt = [
       '请收录所附作业照片。',
       chapterInstruction,
       numbers ? '仅收录原卷第 ' + numbers + ' 题。' : '收录图片中的全部题目。',
       ...[['tags','推荐知识点'],['answer','生成答案'],['analysis','生成解析'],['figures','框选附图']].map(([key,label]) => label + '：' + (input[key] === true ? '是' : '否')),
       ...(note ? ['补充说明：' + note] : []),
-      gridHint,
+      cropGuide,
       '抗干扰要求：照片可能存在倾斜、阴影、学生手写作答、红笔批改或边缘注释。请忽略所有学生手写痕迹，只忠实还原原始印刷题干与选项；若笔迹遮挡导致个别符号无法确认，用【待核对】标出并在 review 中说明。',
       diagramInstruction,
-      '执行步骤：1）先调用 qbank_context 查看现有目录与图片；2）针对识别出的每道题，先按目标章节/章节标签/知识点缩小范围，调用 qbank_check_duplicates 判断题库中是否已有完全相同的题目；3）再调用 qbank_save 提交结构化题目（重复题会自动合并来源或由你跳过说明）。',
-      '每题务必填写简明中文标题 title 和题型 type，公式用 LaTeX。最后简短汇报保存的编号、是否命中重复题以及是否进行了矢量重绘。',
+      '执行步骤：1）先调用 qbank_context 查看现有目录与图片；2）调用 qbank_check_duplicates 按目标章节/章节标签/知识点查重；3）若存在需要原图裁切的带图题，合并调用一次 qbank_preview_crop 核对并修正红框坐标；4）调用 qbank_save 提交结构化题目。',
+      '每题务必填写简明中文标题 title 和题型 type，公式用 LaTeX。最后简短汇报保存的编号、是否命中重复题以及配图方式（原图精裁 / SVG 重绘）。',
     ].join('\n')
-    const promptImage = useMarked ? markedPhoto : photo
     try {
       await controller.prompt({ sessionId, mode: 'queue', requestId: randomUUID(), content: [
-        { type: 'text', text: prompt }, { type: 'image', mediaType: promptImage.mediaType, data: promptImage.data },
+        { type: 'text', text: prompt }, { type: 'image', mediaType: photo.mediaType, data: photo.data },
       ] }, new AbortController().signal)
     } catch (error) {
       const msg = error?.message ?? ''
@@ -620,15 +771,15 @@ function registerRoutes(ctx, store, directory, cleanPhotos) {
     const { sessionId } = await controller.create({ workspaceId: workspace.id, agentPreset: 'question-bank-intake' })
     const { agent } = await controller.resolveAgent(sessionId)
     await applySessionModel(agent, store.overview().preferences)
-    agent.ctx.tools.restrict({ allow: ['qbank_get_question', 'qbank_update_question'] })
+    agent.ctx.tools.restrict({ allow: ['qbank_get_question', 'qbank_preview_svg', 'qbank_update_question'] })
     submitted.add(sessionId)
     const title = 'AI 重绘配图 · ' + (question.code || '') + ' ' + (question.title || '题目').slice(0, 14)
     await controller.rename({ sessionId, title })
     const prompt = [
-      '请仔细对照所附原图以及下方题干，用标准矢量 SVG 代码为题目 id="' + question.id + '" 重绘一张干净、出版级的原题配图，并调用 qbank_update_question 写入 diagrams 字段。',
+      '请仔细对照所附原图以及下方题干，用标准矢量 SVG 代码为题目 id="' + question.id + '" 重绘一张忠实还原原图布局与几何关系的纯净配图，先调用 qbank_preview_svg 渲染自检，确认与原图完全吻合后再调用 qbank_update_question 写入 diagrams 字段。',
       '题干内容：\n' + question.stem,
       ...(instruction ? ['老师特别要求：' + instruction] : []),
-      '重绘规范：1）自动去除拍照倾斜、阴影、学生手写笔迹、红笔批改以及学生自己画的辅助线，只保留原题印刷图形；2）SVG 必须包含 xmlns="http://www.w3.org/2000/svg" 和合理的 viewBox，使用纯白背景矩形，清晰黑色线条（stroke="#18202c"），规范的几何字母/刻度/箭头标注，字号清晰易读；3）保留题库原有字段不变，只更新 diagrams（可附简短 caption 和 reason）。',
+      '重绘与自检规范：1）严格忠实还原原图的视角、各顶点相对位置（上下左右先后关系）、所有实线与虚线（被遮挡棱/底面对角线不可遗漏或画错）、刻度与箭头；2）自动去除学生手写笔迹、红笔批改和学生自画辅助线，只保留原题印刷图形；3）SVG 须含 xmlns="http://www.w3.org/2000/svg" 与合理 viewBox、纯白背景、清晰黑线（stroke="#18202c"）与清晰字母标注；4）必须先调用 qbank_preview_svg 查看你画出来的实际效果，与原图逐项比对修正后再调用 qbank_update_question 保存（保留原有字段不变，只更新 diagrams）。',
     ].join('\n')
     try {
       await controller.prompt({ sessionId, mode: 'queue', requestId: randomUUID(), content: [
@@ -772,8 +923,8 @@ export function apply(ctx) {
   const home = process.env.DSH_HOME || join(homedir(), '.dsh')
   const directory = join(home, 'plugins-data', name)
   const store = openNotebook(join(directory, 'question-bank.sqlite'))
-  const cleanPhotos = new Map()
-  ctx.on('dispose', () => { cleanPhotos.clear(); store.close() })
-  registerTools(ctx, store, cleanPhotos)
-  registerRoutes(ctx, store, directory, cleanPhotos)
+  const previewedSessions = new Set()
+  ctx.on('dispose', () => { previewedSessions.clear(); store.close() })
+  registerTools(ctx, store, previewedSessions)
+  registerRoutes(ctx, store, directory)
 }

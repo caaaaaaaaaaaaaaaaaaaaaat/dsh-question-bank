@@ -1,6 +1,6 @@
 {
   "name": "dsh-question-bank",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "description": "DeepSeek Harness 题库登记插件 — 支持拍照/截图智能录题、AI 自动归类查重、矢量配图重绘与章节管理",
   "type": "module",
   "main": "./host.js",

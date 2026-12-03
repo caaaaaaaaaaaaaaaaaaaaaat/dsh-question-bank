@@ -12,7 +12,7 @@ const defaults = {
   tags: true,
   answer: false,
   analysis: false,
-  redrawDirtyDiagrams: true,
+  redrawDirtyDiagrams: false,
   modelProvider: '',
   modelId: '',
 }

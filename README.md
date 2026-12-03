@@ -2,7 +2,7 @@
 
 面向 **DeepSeek Harness (DSH)** 的本地化教师题库登记插件。支持在桌面端通过 **截图粘贴、拖拽或拍照上传** 智能录题，自动完成 **去手写干扰、LaTeX 公式转写、章节归类、重复题拦截、矢量配图重绘** 与 **多维检索校对**，所有题目与图片均安全保存在本机 SQLite 数据库中。
 
-> 本仓库为 **v1.0.0**（专注「题库登记与整理」核心闭环）；学生错题人关联、错因统计与卷面组卷等能力规划在 **v2.0** 拓展。
+> 当前版本为 **v1.1.0**（专注「题库登记与整理」核心闭环）；学生错题人关联、错因统计与卷面组卷等能力规划在 **v2.0** 拓展。
 
 ---
 
@@ -98,13 +98,15 @@ dsh plugin --profile desktop add ./dsh-question-bank-1.0.0.tgz
 
 ## 开放给所有对话的 AI 工具
 
-本插件向 DSH 注册了以下 7 个通用工具，在任意会话中均可直接口语指挥 AI 操作本地题库：
+本插件向 DSH 注册了以下 9 个通用工具，在任意会话中均可直接口语指挥 AI 操作本地题库：
 
 | 工具名 | 能力说明 |
 | :--- | :--- |
 | `qbank_context` | 获取当前教学目录、各章节题量、录题偏好及当前会话最近的图片附件 |
 | `qbank_manage_folders` | 批量创建「学科 / 教材 / 章节」路径、添加/重命名/删除目录节点 |
 | `qbank_check_duplicates` | 按章节、章节标签或知识点缩小范围，检测题库中完全相同或高度相似的题目 |
+| `qbank_preview_crop` | 两步精准裁图预览：将 AI 初估红框放大并叠加外框 20 格 0–1000 蓝色标尺供目视自检修正 |
+| `qbank_preview_svg` | SVG 重绘自检：将 AI 编写的矢量配图渲染为实际效果图供与原图逐项比对修正 |
 | `qbank_save` | 结构化批量入库（内置防重合并、同章递增编号、附图框选与矢量 SVG 重绘） |
 | `qbank_search` | 按章节、未归类、题型、知识点、编号或关键词检索试题 |
 | `qbank_get_question` | 读取单道试题的完整正文、答案、解析、附图与来源记录 |
@@ -116,7 +118,7 @@ dsh plugin --profile desktop add ./dsh-question-bank-1.0.0.tgz
 
 ```text
 dsh-question-bank/
-├── host.js                 # DSH 宿主端：注册 7 个 AI 工具、本地 HTTP API、模型列表与会话调度
+├── host.js                 # DSH 宿主端：注册 9 个 AI 工具、本地 HTTP API、模型列表与会话调度
 ├── store.js                # SQLite 数据层（schema v3 自动迁移、查重指纹、SVG 消毒、备份恢复）
 ├── cordis.patch.yml        # DSH 插件装配与「题库登记助手」Agent Preset 配置
 ├── client/
