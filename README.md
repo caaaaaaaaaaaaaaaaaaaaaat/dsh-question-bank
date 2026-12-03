@@ -66,16 +66,24 @@
 
 ### 安装到 DSH 桌面端
 
-先打包生成发布包（或直接下载 Release 中的 `dsh-question-bank-1.0.0.tgz`）：
-
-```bash
-npm pack
-```
-
-通过 DSH 自带 CLI 安装至桌面端并重启应用：
+#### 方式一：直接从 npm 安装（推荐，国内镜像同样可用）
 
 ```powershell
-# Windows 示例（请将路径替换为本机实际 DSH 与 tgz 路径）
+# Windows（请按本机实际 DSH 路径调整）
+& 'D:/utils/dsh/resources/runtime/cli/bin/dsh.cmd' plugin --profile desktop add dsh-question-bank
+```
+
+```bash
+# macOS / Linux
+dsh plugin --profile desktop add dsh-question-bank
+```
+
+#### 方式二：离线通过 `.tgz` 安装包安装
+
+从源码目录执行 `npm pack`（或下载 Release 中的 `dsh-question-bank-1.0.0.tgz`）：
+
+```powershell
+# Windows 示例
 & 'D:/utils/dsh/resources/runtime/cli/bin/dsh.cmd' plugin --profile desktop add './dsh-question-bank-1.0.0.tgz'
 ```
 

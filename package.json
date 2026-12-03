@@ -20,6 +20,27 @@
   "scripts": {
     "test": "node --test"
   },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "question-bank",
+    "education",
+    "latex",
+    "sqlite"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/caaaaaaaaaaaaaaaaaaaaaat/dsh-question-bank.git"
+  },
+  "homepage": "https://github.com/caaaaaaaaaaaaaaaaaaaaaat/dsh-question-bank#readme",
+  "bugs": {
+    "url": "https://github.com/caaaaaaaaaaaaaaaaaaaaaat/dsh-question-bank/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
   "engines": {
     "node": ">=24.9.0",
     "dsh": "0.2.2-rc.5"
