@@ -1,0 +1,44 @@
+{
+  "name": "dsh-question-bank",
+  "version": "1.0.0",
+  "description": "DeepSeek Harness 题库登记插件 — 支持拍照/截图智能录题、AI 自动归类查重、矢量配图重绘与章节管理",
+  "type": "module",
+  "main": "./host.js",
+  "exports": {
+    ".": "./host.js",
+    "./client": "./client/client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "host.js",
+    "store.js",
+    "client",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=24.9.0",
+    "dsh": "0.2.2-rc.5"
+  },
+  "license": "MIT",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "slots",
+        "sidebarRightTabs",
+        "sidebarRight"
+      ],
+      "external": [
+        "react"
+      ]
+    }
+  }
+}

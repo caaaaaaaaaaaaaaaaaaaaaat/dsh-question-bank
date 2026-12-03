@@ -1,0 +1,652 @@
+import { randomUUID } from 'node:crypto'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { NotebookError, openNotebook } from './store.js'
+
+export const name = 'question-bank'
+export const inject = ['tools', 'attachments', 'webServer']
+const base = '/dsh-question-bank'
+const maxBackup = 64 * 1024 * 1024
+const str = description => ({ type: 'string', description })
+const int = description => ({ type: 'integer', description })
+const boolean = description => ({ type: 'boolean', description })
+const array = (items, description) => ({ type: 'array', items, description })
+const object = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false })
+const rect = array({ type: 'number' }, '四个 0–1 比例：[左, 上, 宽, 高]。必须真实对应原图；无法确定时省略。')
+const diagramInput = object({
+  svg: str('标准矢量 SVG 代码（含 xmlns 和 viewBox、白底、清晰黑线与规范标注，严禁包含 script/foreignObject/外部链接），用于还原去除倾斜、笔迹与学生辅助线后的纯净原题图形。'),
+  caption: str('简短图注，例如 重绘几何图、数轴示意图'),
+  reason: str('重绘原因，例如 原图含手写辅助线、拍照倾斜或有批改涂鸦'),
+}, ['svg'])
+const questionInput = object({
+  number: str('原题号，例如 3、5。未印题号的单题用 1。多张照片题号重复时用 页码-题号。'),
+  chapter: str('该题所属章节编号（从 qbank_context 的 folders 中选择 depth=2 的 id）；无匹配章节时留空字符串 "" 存入未归类。'),
+  title: str('简明中文短标题，概括本题核心考点或内容（建议填写）。'),
+  type: str('例如 选择题、填空题、解答题。'),
+  stem: str('忠实转录原始印刷题干和选项，忽略学生手写笔迹与批改。公式用 $…$ 或 $$…$$。看不清用【待核对】标出。'),
+  image: int('题目所用图片，以所选用户消息里的图片顺序从 1 开始。单图默认 1。'),
+  region: rect,
+  figures: array(rect, '仅当题目本身包含几何图、函数图、数轴、流程图、表格等图形时填写独立区域框；纯文字题不要填。'),
+  diagrams: array(diagramInput, '当原题图形存在学生手绘辅助线、涂鸦注释或严重倾斜反光时，用标准 SVG 代码重绘的纯净矢量原图。原图干净清晰时可省略。'),
+  tags: array(str('知识点'), '只在收录偏好开启或老师本次要求时填写。'),
+  answer: str('参考答案，只在偏好开启或老师本次要求时填写。'),
+  analysis: str('参考解析，只在偏好开启或老师本次要求时填写。'),
+  review: str('只写实际疑点，例如 右下角条件模糊，或已重绘矢量图请核对。可确认时留空。'),
+}, ['number', 'stem'])
+const savedShape = object({
+  id: str('题目编号'), seq: int('章节内递增序号'), code: str('格式化编号如 #001'),
+  chapter: str('章节编号，未归类时为空字符串'), chapterName: str('章节名或未归类'),
+  number: str('原题号'), title: str('题目标题'), review: str('待核对事项'),
+  duplicate: boolean('是否命中题库已有完全相同的题目并自动合并来源'),
+}, ['id', 'chapter', 'chapterName', 'number', 'review'])
+
+function directMessages(session) {
+  const messages = []
+  for (let seq = session.seq - 1; seq >= session.inheritedEventCount && messages.length < 12; seq--) {
+    const event = session.eventAt(seq)
+    if (event?.type !== 'user/message' || event.data.source?.kind !== 'user') continue
+    const parts = Array.isArray(event.data.content) ? event.data.content : []
+    const images = parts.filter(part => part.type === 'image' && part.attachment).map(part => part.attachment)
+    messages.push({ seq, images })
+  }
+  return messages
+}
+
+function registerTools(ctx, store) {
+  const register = (toolName, description, parameters, schema, execute, present) => ctx.tools.register({
+    name: toolName, description, parameters,
+    execute,
+    output: {
+      schema,
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+      ...(present ? { presentationMeta: (_args, value) => ({ questions: value }) } : {}),
+    },
+  })
+
+  register('qbank_context',
+    '操作题库登记前先调用。返回现有教学目录（学科/教材/章节及 ID）、各章节题量、录题偏好及当前会话最近用户图片的消息序号。所有会话均可使用题库登记工具。',
+    object({}), { type: 'string' }, (_args, exec) => {
+      const overview = store.overview()
+      const images = directMessages(exec.agent.session).filter(message => message.images.length).map(message => ({
+        message: message.seq,
+        images: message.images.map(({ name, width, height }, index) => ({ index: index + 1, name: name ?? '', width, height })),
+      }))
+      return JSON.stringify({ ...overview, images })
+    })
+
+  register('qbank_manage_folders',
+    '在题库登记中批量创建、添加或重命名教学目录（学科 → 教材 → 章节）。支持用户在任何会话里用口语描述来快速建目录。',
+    object({
+      paths: array(object({
+        subject: str('学科名称，例如 初中数学'),
+        book: str('教材名称，例如 浙教版·七年级上册'),
+        chapter: str('章节名称，例如 第1章 有理数'),
+      }, ['subject', 'book', 'chapter']), '一次批量创建多条完整「学科/教材/章节」路径（同名自动复用，不重复创建）。'),
+      create: array(object({
+        parent: str('父节点 id；创建顶层学科时省略或留空'),
+        name: str('节点名称'),
+      }, ['name']), '按父节点创建单个目录节点'),
+      rename: array(object({
+        id: str('要重命名的目录节点 id'),
+        name: str('新名称'),
+      }, ['id', 'name']), '重命名已有目录节点'),
+      remove: array(str('要删除的目录节点 id（该目录下的题目会自动保留并移入未归类）'), '删除目录节点'),
+    }),
+    { type: 'string' },
+    args => {
+      const created = []
+      const removed = []
+      if (Array.isArray(args.paths)) {
+        for (const p of args.paths.slice(0, 60)) {
+          created.push(store.createPath(p))
+        }
+      }
+      if (Array.isArray(args.create)) {
+        for (const c of args.create.slice(0, 30)) {
+          created.push(store.createFolder({ parent: c.parent || null, name: c.name }))
+        }
+      }
+      if (Array.isArray(args.rename)) {
+        for (const r of args.rename.slice(0, 30)) {
+          store.renameFolder(r.id, r.name)
+        }
+      }
+      if (Array.isArray(args.remove)) {
+        for (const id of args.remove.slice(0, 20)) {
+          removed.push({ id, ...store.deleteFolder(id) })
+        }
+      }
+      return JSON.stringify({ created, removed, folders: store.overview().folders })
+    })
+
+  register('qbank_check_duplicates',
+    '入库前或查重时调用。建议先通过 chapter / chapterLabel / tags 缩小范围，再传入题干 stem 筛查题库中是否已存在一模一样或高度相似的题目。',
+    object({
+      chapter: str('目标章节 id，缩小筛选范围（可选）'),
+      uncategorized: boolean('是否仅在未归类题目中筛选'),
+      chapterLabel: str('章节标签关键词，如 有理数、全等三角形（可选）'),
+      tags: array(str('知识点'), '按知识点缩小筛选范围（可选）'),
+      stem: str('待查重的题干正文'),
+      q: str('额外关键词（可选）'),
+    }),
+    { type: 'string' },
+    args => JSON.stringify(store.findDuplicates(args)))
+
+  register('qbank_save',
+    '在老师要求收录题目时调用。先调用 qbank_context 获取目录与图片，建议先用 qbank_check_duplicates 按章节和知识点缩小范围查重，再调用本工具。每道题自动在所属章节内生成递增编号；若存在完全相同的题目会自动合并来源不重复入库；纯文字题不要填 figures，带图题才填 figures；无匹配章节时 chapter 留空存入「未归类」。',
+    object({
+      chapter: str('qbank_context 返回的章节编号；留空字符串 "" 表示按各题自身 chapter 字段或存入未归类；省略时使用默认收录章。'),
+      message: int('qbank_context 返回的用户图片消息序号；省略时用本次用户消息。引用上轮图须明确提供。'),
+      allowDuplicate: boolean('仅在老师明确要求保留重复题时设为 true，默认 false 自动防重。'),
+      questions: array(questionInput, '结构化题目。先按老师要求选择题号，再一次提交。'),
+    }, ['questions']),
+    array(savedShape, '实际保存的题目编号、章节内序号及防重状态。'),
+    async (args, exec) => {
+      const session = exec.agent.session
+      const messages = directMessages(session)
+      const latest = messages[0]
+      const message = args.message === undefined ? latest : messages.find(candidate => candidate.seq === args.message)
+      if (!latest || !message) throw new NotebookError('请从当前会话最近的用户消息选择图片。')
+      if (!Array.isArray(args.questions) || args.questions.length < 1 || args.questions.length > 30) {
+        throw new NotebookError('每次可收录 1–30 道题。')
+      }
+      const photos = new Map()
+      const questions = []
+      for (const question of args.questions) {
+        exec.signal.throwIfAborted()
+        let photo
+        if (question.image !== undefined || message.images.length) {
+          const index = question.image ?? (message.images.length === 1 ? 1 : undefined)
+          if (!Number.isInteger(index) || index < 1 || !message.images[index - 1]) throw new NotebookError('请指定每题使用的有效图片序号。')
+          if (!photos.has(index)) {
+            const result = await ctx.attachments.readImage(message.images[index - 1], exec.signal)
+            photos.set(index, { ...result.ref, data: result.data })
+          }
+          photo = photos.get(index)
+        }
+        questions.push({ ...question, photo, aiAnswer: Boolean(question.answer), aiAnalysis: Boolean(question.analysis) })
+      }
+      exec.signal.throwIfAborted()
+      const overview = store.overview()
+      const topChapter = args.chapter === undefined
+        ? (overview.preferences.chapter ?? null)
+        : (args.chapter === '' ? null : args.chapter)
+      const saved = store.saveBatch({
+        chapter: topChapter,
+        request: `${session.id}/${latest.seq}`, session: session.id, message: String(message.seq),
+        questions, allowDuplicate: Boolean(args.allowDuplicate),
+      })
+      const names = new Map(overview.folders.map(folder => [folder.id, folder.name]))
+      return saved.map(question => ({
+        ...question,
+        chapter: question.chapter ?? '',
+        chapterName: question.chapter ? (names.get(question.chapter) ?? '') : '未归类',
+        title: question.title || question.stem || '',
+      }))
+    }, true)
+
+  register('qbank_search',
+    '在本地题库登记检索题目列表；支持按章节、未归类、题型、知识点、编号或关键词查询。',
+    object({
+      chapter: str('章节编号'),
+      uncategorized: boolean('仅查未归类题目'),
+      q: str('编号（如 #001）、题干、章节或知识点关键词'),
+      tag: str('精确的知识点名'),
+      type: str('题型，如 选择题、解答题'),
+      review: boolean('只查待核对题目'),
+    }),
+    { type: 'string' },
+    args => JSON.stringify(store.search({ ...args, limit: 30 })))
+
+  register('qbank_get_question',
+    '按题目 id 读取完整题目详情（含题干、答案、解析、知识点、编号和归属章节）。',
+    object({ id: str('题目 id') }, ['id']),
+    { type: 'string' },
+    args => JSON.stringify(store.question(args.id)))
+
+  register('qbank_update_question',
+    '修改题库登记中已有题目的章节归属、标题、题型、知识点、题干、答案、解析、重绘矢量图或核对状态。常用于将未归类题目批量归类、完善解析或通过 SVG 代码重绘干净原图。',
+    object({
+      id: str('题目 id'),
+      chapter: str('目标章节 id；传空字符串 "" 表示设为未归类；省略则保持不变'),
+      title: str('短标题'),
+      type: str('题型'),
+      stem: str('题干'),
+      tags: array(str('知识点'), '知识点列表'),
+      answer: str('答案'),
+      analysis: str('解析'),
+      diagrams: array(diagramInput, 'AI 代码重绘的纯净矢量 SVG 配图列表（用于替代含辅助线/笔迹/倾斜的原图）。'),
+      review: str('待核对事项，传 "" 表示标记为已核对'),
+    }, ['id']),
+    { type: 'string' },
+    args => {
+      const { id, ...patch } = args
+      if (patch.chapter === '') patch.chapter = null
+      store.update(id, patch)
+      return JSON.stringify(store.question(id))
+    })
+}
+
+function respond(res, status, value) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' })
+  res.end(JSON.stringify(value))
+}
+
+function allowLocal(req) {
+  if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress)) return false
+  const host = req.headers.host?.toLowerCase() ?? ''
+  if (!/^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/.test(host)) return false
+  const origin = req.headers.origin
+  if (origin && origin !== `http://${host}` && origin !== `https://${host}`) return false
+  return !req.headers['sec-fetch-site'] || req.headers['sec-fetch-site'] === 'same-origin'
+}
+
+async function readJson(req, max) {
+  if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] ?? '')) throw new NotebookError('请求须使用 JSON。')
+  if (Number(req.headers['content-length']) > max) throw new NotebookError('文件超过大小上限。')
+  let size = 0
+  const chunks = []
+  for await (const chunk of req) {
+    size += chunk.length
+    if (size > max) throw new NotebookError('文件超过大小上限。')
+    chunks.push(chunk)
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  } catch {
+    throw new NotebookError('无法读取 JSON 文件。')
+  }
+}
+
+function registerRoutes(ctx, store, directory) {
+  let workspacePending
+  const submitted = new Set()
+
+  async function listAvailableModels(preferences) {
+    const llm = ctx.get('llm')
+    const defaultSvc = ctx.get('agentDefaultModel')
+    let globalDefault = null
+    try {
+      const cur = defaultSvc?.currentSelection?.()
+      if (cur?.provider && cur?.model) globalDefault = { provider: cur.provider, model: cur.model }
+    } catch {}
+
+    const providers = llm?.listProviders?.() ?? []
+    const models = []
+    for (const provider of providers) {
+      try {
+        const list = await llm.listModels(provider.id)
+        for (const m of list) {
+          const mods = Array.isArray(m.inputModalities) ? m.inputModalities : null
+          models.push({
+            provider: m.provider,
+            providerName: provider.name || provider.id,
+            id: m.id,
+            name: m.name || m.id,
+            description: m.description || '',
+            inputModalities: mods,
+            supportsImage: mods ? mods.includes('image') : null,
+          })
+        }
+      } catch {}
+    }
+
+    const pluginSelected = preferences?.modelProvider && preferences?.modelId
+      ? { provider: preferences.modelProvider, model: preferences.modelId }
+      : null
+    const target = pluginSelected ?? globalDefault
+    let effective = null
+    if (target) {
+      const matched = models.find(m => m.provider === target.provider && m.id === target.model)
+      if (matched) {
+        effective = { ...matched, source: pluginSelected ? 'plugin' : 'global' }
+      } else {
+        let supportsImage = null
+        let name = target.model
+        let mods = null
+        try {
+          const info = await llm?.resolveModelInfo?.(target.provider, target.model)
+          if (info) {
+            name = info.name || target.model
+            if (Array.isArray(info.inputModalities)) {
+              mods = info.inputModalities
+              supportsImage = mods.includes('image')
+            }
+          }
+        } catch {}
+        const prov = providers.find(p => p.id === target.provider)
+        effective = {
+          provider: target.provider,
+          providerName: prov?.name || target.provider,
+          id: target.model,
+          name,
+          inputModalities: mods,
+          supportsImage,
+          source: pluginSelected ? 'plugin' : 'global',
+        }
+      }
+    }
+    return { models, globalDefault, selected: pluginSelected, effective }
+  }
+
+  async function applySessionModel(agent, preferences) {
+    const info = await listAvailableModels(preferences)
+    if (info.selected && agent?.model?.select) {
+      const llm = ctx.get('llm')
+      try {
+        await llm?.resolveCallConfig?.({ provider: info.selected.provider, model: info.selected.model })
+        agent.model.select({ provider: info.selected.provider, model: info.selected.model })
+      } catch (err) {
+        throw new NotebookError('无法切换到所选模型「' + info.selected.model + '」，请在「设置」重新选择可用模型。' + (err?.message ? '（' + err.message + '）' : ''))
+      }
+    }
+    return info.effective
+  }
+
+  const visionErrorPattern = /不支持.{0,12}(图片|图像|视觉|识图)|无法(查看|读取|识别|看到|解析|处理|接收).{0,12}(图片|图像)|看不到.{0,8}(图片|图像)|不能.{0,8}(看图|识图|识别图片)|缺少.{0,8}(视觉|图片)能力|未开启.{0,8}图片|image[_\s-]?url|does not support.{0,20}image|not support.{0,20}(image|vision|multimodal)|cannot (see|view|read|process|inspect).{0,16}image|unsupported.{0,16}(image|media|modality)|invalid.{0,16}image/i
+
+  function inspectSessionOutcome(sessionId) {
+    const session = submitted.has(sessionId) && ctx.get('sessions')?.get(sessionId)
+    if (!session) return { ended: !submitted.has(sessionId), visionError: false, sessionError: '', assistantText: '' }
+    let ended = false
+    let sessionError = ''
+    let assistantText = ''
+    for (let i = session.seq - 1; i >= 0; i--) {
+      const event = session.eventAt(i)
+      if (!event) continue
+      if (event.type === 'turn/end') {
+        ended = true
+        const failMsg = event.data?.error?.message || event.data?.failure?.message || event.data?.reason?.failure?.message || (typeof event.data?.error === 'string' ? event.data.error : '')
+        if (failMsg && !sessionError) sessionError = String(failMsg)
+      } else if (event.type === 'turn/start') {
+        break
+      } else if (!assistantText && (event.type === 'assistant/message' || event.type === 'model/message' || event.data?.role === 'assistant')) {
+        const parts = Array.isArray(event.data?.content) ? event.data.content : []
+        const textOut = parts.filter(p => p?.type === 'text' && p.text).map(p => p.text).join('\n').trim()
+        if (textOut) assistantText = textOut
+      } else if (!sessionError && (event.type === 'error' || event.type === 'turn/error' || event.data?.failure?.message)) {
+        const msg = event.data?.failure?.message || event.data?.message || event.data?.error
+        if (typeof msg === 'string' && msg) sessionError = msg
+      }
+    }
+    const combined = [sessionError, assistantText].filter(Boolean).join('\n')
+    const visionError = Boolean(ended && combined && visionErrorPattern.test(combined))
+    return {
+      ended,
+      visionError,
+      sessionError: sessionError.slice(0, 400),
+      assistantText: assistantText.slice(0, 400),
+    }
+  }
+
+  async function ensureWorkspace() {
+    const registry = ctx.get('workspaceRegistry')
+    const path = join(directory, 'workspace')
+    mkdirSync(path, { recursive: true })
+    let workspace = registry.list().find(item => item.path === path)
+    if (!workspace) {
+      workspacePending ??= registry.create(path, '题库登记 · 录题').finally(() => { workspacePending = undefined })
+      workspace = await workspacePending
+    }
+    return workspace
+  }
+
+  function isSessionEnded(sessionId) {
+    const session = submitted.has(sessionId) && ctx.get('sessions')?.get(sessionId)
+    if (!session) return !submitted.has(sessionId)
+    for (let i = session.seq - 1; i >= 0; i--) {
+      const event = session.eventAt(i)
+      if (event.type === 'turn/end') return true
+      if (event.type === 'turn/start') return false
+    }
+    return false
+  }
+
+  async function startIntake(input) {
+    const { folders, preferences } = store.overview()
+    const scopeMode = input.scopeMode === 'manual' ? 'manual' : (input.scopeMode === 'auto' ? 'auto' : (preferences.autoChapter ? 'auto' : 'manual'))
+    let chapter = null
+    if (scopeMode === 'manual') {
+      chapter = folders.find(node => node.depth === 2 && node.id === input.chapter)
+      if (!chapter) throw new NotebookError('请选择收录章节，或切换为「AI 自动判断」。')
+    }
+    const photo = input.photo
+    if (!photo || typeof photo.data !== 'string' || !['image/jpeg','image/png','image/webp','image/gif'].includes(photo.mediaType)) throw new NotebookError('请选择作业照片。')
+    const numbers = String(input.numbers ?? '').trim()
+    if (numbers && !/^\d+(?:[、,，\s]+\d+)*$/.test(numbers)) throw new NotebookError('请用逗号分隔题号，例如 3，5。')
+    const note = String(input.note ?? '').trim().slice(0, 1000)
+    const controller = ctx.get('sessionController')
+    const workspace = await ensureWorkspace()
+    const { sessionId } = await controller.create({ workspaceId: workspace.id, agentPreset: 'question-bank-intake' })
+    const { agent } = await controller.resolveAgent(sessionId)
+    await applySessionModel(agent, preferences)
+    agent.ctx.tools.restrict({ allow: ['qbank_context', 'qbank_check_duplicates', 'qbank_save'] })
+    submitted.add(sessionId)
+    const title = (chapter ? chapter.name : 'AI 自动归类') + ' · ' + (numbers ? '第 ' + numbers + ' 题' : '智能录题')
+    await controller.rename({ sessionId, title })
+    const chapterInstruction = chapter
+      ? '目标章节已手动指定为「' + chapter.name + '」，调用 qbank_save 时请传入 chapter="' + chapter.id + '"。'
+      : '章节归属由你自动判断：先用 qbank_context 查看现有目录（depth=2 为章节）。若题目明确属于某个现有章节，在对应题目的 chapter 字段填入该章节 id；若现有目录为空或没有对应章节，请务必将顶层和该题的 chapter 均设为 ""（空字符串，存入「未归类」），不要强行归入无关章节。'
+    const redrawEnabled = input.redrawDirtyDiagrams !== undefined ? Boolean(input.redrawDirtyDiagrams) : (preferences.redrawDirtyDiagrams !== false)
+    const diagramInstruction = redrawEnabled
+      ? '图形净化兜底：如果题目带几何图、数轴、函数图、流程图或表格，且原图存在【拍照倾斜、学生手绘辅助线、手写标注/涂鸦或重影反光】，请保留原图来源的同时，用清晰规范的矢量 SVG 代码在 diagrams 字段中重绘一版去除手写笔迹与学生辅助线的纯净原题图形（白底黑线、明确 viewBox、规范字母标注，并在 reason 说明重绘原因，review 提醒老师核对重绘图）；若原图本身干净端正，仅用 figures 框选即可。纯文字题 figures 与 diagrams 均留空。'
+      : '仅当题目本身含几何图/数轴/函数图/流程图/表格时填写 figures 区域，纯文字题 figures 留空。'
+    const prompt = [
+      '请收录所附作业照片。',
+      chapterInstruction,
+      numbers ? '仅收录原卷第 ' + numbers + ' 题。' : '收录图片中的全部题目。',
+      ...[['tags','推荐知识点'],['answer','生成答案'],['analysis','生成解析'],['figures','框选附图']].map(([key,label]) => label + '：' + (input[key] === true ? '是' : '否')),
+      ...(note ? ['补充说明：' + note] : []),
+      '抗干扰要求：照片可能存在倾斜、阴影、学生手写作答、红笔批改或边缘注释。请忽略所有学生手写痕迹，只忠实还原原始印刷题干与选项；若笔迹遮挡导致个别符号无法确认，用【待核对】标出并在 review 中说明。',
+      diagramInstruction,
+      '执行步骤：1）先调用 qbank_context 查看现有目录与图片；2）针对识别出的每道题，先按目标章节/章节标签/知识点缩小范围，调用 qbank_check_duplicates 判断题库中是否已有完全相同的题目；3）再调用 qbank_save 提交结构化题目（重复题会自动合并来源或由你跳过说明）。',
+      '每题务必填写简明中文标题 title 和题型 type，公式用 LaTeX。最后简短汇报保存的编号、是否命中重复题以及是否进行了矢量重绘。',
+    ].join('\n')
+    try {
+      await controller.prompt({ sessionId, mode: 'queue', requestId: randomUUID(), content: [
+        { type: 'text', text: prompt }, { type: 'image', mediaType: photo.mediaType, data: photo.data },
+      ] }, new AbortController().signal)
+    } catch (error) {
+      const msg = error?.message ?? ''
+      if (visionErrorPattern.test(msg)) {
+        throw new NotebookError('当前模型返回不支持图片识别，请切换为支持识图的模型后重试。（' + msg + '）')
+      }
+      throw new NotebookError('未能发送图片，请检查当前模型是否支持图片输入或连接正常。' + msg)
+    }
+    return { sessionId, title }
+  }
+
+  async function startFolderBuilder(input) {
+    const instruction = String(input.instruction ?? '').trim()
+    if (!instruction || instruction.length > 1200) throw new NotebookError('请用简短的口语描述想创建的学科、教材或章节。')
+    const controller = ctx.get('sessionController')
+    const workspace = await ensureWorkspace()
+    const { sessionId } = await controller.create({ workspaceId: workspace.id, agentPreset: 'question-bank-intake' })
+    const { agent } = await controller.resolveAgent(sessionId)
+    await applySessionModel(agent, store.overview().preferences)
+    agent.ctx.tools.restrict({ allow: ['qbank_context', 'qbank_manage_folders'] })
+    submitted.add(sessionId)
+    const title = 'AI 建目录 · ' + instruction.slice(0, 18)
+    await controller.rename({ sessionId, title })
+    const prompt = [
+      '请根据老师的口语描述，使用 qbank_context 查看已有目录，再调用 qbank_manage_folders（优先用 paths 批量创建）建立清晰规范的三级教学目录（学科 → 教材 → 章节）。',
+      '如果老师只提了教材版本和年级（例如「浙教版七年级上册数学」），请结合对应国内主流教材的标准章节目录补全各章；如果老师明确列出了章节，则严格按老师要求创建。',
+      '老师描述：' + instruction,
+    ].join('\n')
+    try {
+      await controller.prompt({ sessionId, mode: 'queue', requestId: randomUUID(), content: [{ type: 'text', text: prompt }] }, new AbortController().signal)
+    } catch (error) {
+      throw new NotebookError('发起 AI 建目录失败：' + (error.message ?? ''))
+    }
+    return { sessionId, title }
+  }
+
+  async function startDiagramRedraw(input) {
+    const question = store.question(input.id)
+    const source = question.sources.find(s => s.image)
+    if (!source) throw new NotebookError('这道题没有关联的来源原图，无法对照重绘。')
+    const photo = store.image(source.image)
+    if (!photo) throw new NotebookError('找不到来源原图数据。')
+    const instruction = String(input.instruction ?? '').trim().slice(0, 600)
+    const controller = ctx.get('sessionController')
+    const workspace = await ensureWorkspace()
+    const { sessionId } = await controller.create({ workspaceId: workspace.id, agentPreset: 'question-bank-intake' })
+    const { agent } = await controller.resolveAgent(sessionId)
+    await applySessionModel(agent, store.overview().preferences)
+    agent.ctx.tools.restrict({ allow: ['qbank_get_question', 'qbank_update_question'] })
+    submitted.add(sessionId)
+    const title = 'AI 重绘配图 · ' + (question.code || '') + ' ' + (question.title || '题目').slice(0, 14)
+    await controller.rename({ sessionId, title })
+    const prompt = [
+      '请仔细对照所附原图以及下方题干，用标准矢量 SVG 代码为题目 id="' + question.id + '" 重绘一张干净、出版级的原题配图，并调用 qbank_update_question 写入 diagrams 字段。',
+      '题干内容：\n' + question.stem,
+      ...(instruction ? ['老师特别要求：' + instruction] : []),
+      '重绘规范：1）自动去除拍照倾斜、阴影、学生手写笔迹、红笔批改以及学生自己画的辅助线，只保留原题印刷图形；2）SVG 必须包含 xmlns="http://www.w3.org/2000/svg" 和合理的 viewBox，使用纯白背景矩形，清晰黑色线条（stroke="#18202c"），规范的几何字母/刻度/箭头标注，字号清晰易读；3）保留题库原有字段不变，只更新 diagrams（可附简短 caption 和 reason）。',
+    ].join('\n')
+    try {
+      await controller.prompt({ sessionId, mode: 'queue', requestId: randomUUID(), content: [
+        { type: 'text', text: prompt },
+        { type: 'image', mediaType: photo.mediaType, data: Buffer.from(photo.data).toString('base64') },
+      ] }, new AbortController().signal)
+    } catch (error) {
+      throw new NotebookError('发起 AI 重绘配图失败：' + (error.message ?? ''))
+    }
+    return { sessionId, title }
+  }
+
+  const route = (path, handler) => ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: base + path, handler }), name + path)
+  const style = readFileSync(new URL('./client/notebook.css', import.meta.url))
+  const katex = readFileSync(new URL('./client/vendor/katex.min.js', import.meta.url))
+  route('/notebook.css', (_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8' })
+    res.end(style)
+  })
+  route('/katex.js', (_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'X-Content-Type-Options': 'nosniff' })
+    res.end(katex)
+  })
+  route('/image', (req, res) => {
+    if (req.method !== 'GET' || !allowLocal(req)) return respond(res, 403, { error: '请在本机 DSH 中打开。' })
+    const id = new URL(req.url, 'http://localhost').searchParams.get('id')
+    const image = id && /^[a-f0-9]{64}$/.test(id) && store.image(id)
+    if (!image) return respond(res, 404, { error: '找不到图片。' })
+    res.writeHead(200, { 'Content-Type': image.mediaType, 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff', 'Cross-Origin-Resource-Policy': 'same-origin' })
+    res.end(image.data)
+  })
+  route('/data', async (req, res) => {
+    if (req.method !== 'POST' || !allowLocal(req) || req.headers['x-dsh-qbank'] !== '1') {
+      return respond(res, 403, { error: '请在本机 DSH 中打开。' })
+    }
+    try {
+      const action = new URL(req.url, 'http://localhost').searchParams.get('action')
+      const input = await readJson(req, action === 'restore' ? maxBackup : 12 * 1024 * 1024)
+      if (!input || typeof input !== 'object' || Array.isArray(input)) throw new NotebookError('请求内容无效。')
+      let result
+      switch (action) {
+        case 'overview': result = store.overview(); break
+        case 'models': result = await listAvailableModels(store.overview().preferences); break
+        case 'intake': result = await startIntake(input); break
+        case 'intakeStatus': {
+          const rows = store.intakeResults(input.sessionId)
+          const outcome = inspectSessionOutcome(input.sessionId)
+          result = { rows, ...outcome }
+          break
+        }
+        case 'aiFolders': result = await startFolderBuilder(input); break
+        case 'aiFoldersStatus': {
+          result = { ended: isSessionEnded(input.sessionId), overview: store.overview() }
+          break
+        }
+        case 'aiRedrawDiagram': result = await startDiagramRedraw(input); break
+        case 'aiRedrawStatus': {
+          const outcome = inspectSessionOutcome(input.sessionId)
+          result = { ...outcome, question: input.id ? store.question(input.id) : null }
+          break
+        }
+        case 'list': {
+          const scope = {
+            chapter: input.chapter ?? null,
+            uncategorized: Boolean(input.uncategorized),
+            book: input.book ?? null,
+            subject: input.subject ?? null,
+          }
+          result = { questions: store.search({ ...input, limit: 41 }), tags: store.tags(scope), types: store.types(scope) }
+          break
+        }
+        case 'duplicates': {
+          result = store.listDuplicateGroups({
+            chapter: input.chapter ?? null,
+            uncategorized: Boolean(input.uncategorized),
+            book: input.book ?? null,
+            subject: input.subject ?? null,
+          })
+          break
+        }
+        case 'question': result = store.question(input.id); break
+        case 'delete': store.deleteQuestion(input.id); break
+        case 'createFolder': result = store.createFolder(input); break
+        case 'createPath': result = store.createPath(input); break
+        case 'renameFolder': store.renameFolder(input.id, input.name); break
+        case 'deleteFolder': result = store.deleteFolder(input.id); break
+        case 'clearAll': {
+          if (input.confirm !== true) throw new NotebookError('请二次确认清空题库。')
+          const previous = store.backup()
+          if (previous.folders.length || previous.questions.length) {
+            const backups = join(directory, 'backups')
+            mkdirSync(backups, { recursive: true })
+            writeFileSync(join(backups, `before-clear-${randomUUID()}.json`), JSON.stringify(previous), { flag: 'wx' })
+          }
+          store.clearAll()
+          result = store.overview()
+          break
+        }
+        case 'preferences': result = store.preferences(input); break
+        case 'update': store.update(input.id, input.patch, input.revision); break
+        case 'addSource': {
+          let photo
+          if (input.photo) {
+            try {
+              const ref = await ctx.attachments.saveImage({
+                mediaType: input.photo.mediaType, data: Buffer.from(input.photo.data, 'base64'), name: input.photo.name,
+              })
+              const stored = await ctx.attachments.readImage(ref)
+              photo = { ...stored.ref, data: stored.data }
+            } catch {
+              throw new NotebookError('无法读取这张照片，请选择可打开的 JPEG、PNG、WebP 或 GIF。')
+            }
+          }
+          store.addSource(input.id, { note: input.note, photo })
+          break
+        }
+        case 'backup': result = store.backup(); break
+        case 'restore': {
+          if (input.confirm !== true) throw new NotebookError('请确认恢复题库。')
+          const previous = store.backup()
+          if (previous.folders.length || previous.questions.length) {
+            const backups = join(directory, 'backups')
+            mkdirSync(backups, { recursive: true })
+            writeFileSync(join(backups, `before-restore-${randomUUID()}.json`), JSON.stringify(previous), { flag: 'wx' })
+          }
+          store.restore(input.snapshot)
+          result = store.overview()
+          break
+        }
+        default: return respond(res, 404, { error: '找不到题库操作。' })
+      }
+      respond(res, 200, { data: result ?? null })
+    } catch (error) {
+      if (!(error instanceof NotebookError)) ctx.logger('question-bank').warn(error)
+      respond(res, error instanceof NotebookError ? 400 : 500, { error: error instanceof NotebookError ? error.message : '题库操作未完成，请稍后重试或检查备份。' })
+    }
+  })
+}
+
+export function apply(ctx) {
+  const home = process.env.DSH_HOME || join(homedir(), '.dsh')
+  const directory = join(home, 'plugins-data', name)
+  const store = openNotebook(join(directory, 'question-bank.sqlite'))
+  ctx.on('dispose', () => store.close())
+  registerTools(ctx, store)
+  registerRoutes(ctx, store, directory)
+}

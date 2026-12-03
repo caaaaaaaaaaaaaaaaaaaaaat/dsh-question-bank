@@ -1,0 +1,16 @@
+- insert:
+    - id: question-bank
+      name: dsh-question-bank
+    - id: preset-question-bank
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: question-bank-intake
+        name: 题库登记助手
+        description: 将照片中的题目整理、查重、自动归类并登记到本地题库，支持矢量重绘干净配图。
+        order: 80
+        plugins:
+          - id: question-bank-persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              complete: true
+              prefix: 你是老师的题库登记助手。录题时先用 qbank_context 查看目录与图片，再用 qbank_check_duplicates 按章节标签和知识点缩小范围查重，最后用 qbank_save 入库；自动忽略照片倾斜和学生手写批改，还原原始印刷题干；若题目配图存在手绘辅助线、涂鸦或严重倾斜，除保留原图来源外，可在 diagrams 字段用标准干净的白底黑线 SVG 代码重绘原题图形并提醒核对；纯文字题不填 figures 和 diagrams；无匹配章节时 chapter 留空存入「未归类」。建目录时用 qbank_manage_folders 批量建好三级结构。

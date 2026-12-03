@@ -1,0 +1,77 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { apply } from '../host.js'
+import { openNotebook } from '../store.js'
+
+test('registered save tool resolves only images owned by the current session', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'qbank-host-'))
+  const previousHome = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  const handlers = new Map()
+  const disposers = []
+  const recognized = new Set()
+  const ownedPhoto = { attachmentId: 'owned', mediaType: 'image/png', name: '练习.png', width: 24, height: 32 }
+  apply({
+    on: (_name, fn) => disposers.push(fn),
+    effect: fn => fn(),
+    webServer: { register: () => () => {} },
+    tools: { register: tool => handlers.set(tool.name, tool) },
+    attachments: { async readImage(ref) {
+      recognized.add(ref.attachmentId)
+      return { ref, data: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lS8AAAAASUVORK5CYII=', 'base64') }
+    } },
+  })
+  let sqlite
+  t.after(() => {
+    sqlite?.close()
+    disposers.forEach(dispose => dispose())
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    rmSync(home, { recursive: true, force: true })
+  })
+  sqlite = openNotebook(join(home, 'plugins-data', 'question-bank', 'question-bank.sqlite'))
+  const chapter = sqlite.createPath({ subject: '数学', book: '八年级上册', chapter: '三角形' })
+  const inherited = { ...ownedPhoto, attachmentId: 'inherited' }
+  const events = [
+    { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'image', attachment: inherited }] } },
+    { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'image', attachment: ownedPhoto }] } },
+    { type: 'user/message', data: { source: { kind: 'plugin' }, content: [{ type: 'image', attachment: inherited }] } },
+  ]
+  const session = { id: 'lesson', inheritedEventCount: 1, seq: events.length, eventAt: seq => events[seq] }
+  const exec = { agent: { session }, signal: new AbortController().signal }
+  const ctx = JSON.parse(handlers.get('qbank_context').execute({}, exec))
+  assert.deepEqual(ctx.images.map(entry => entry.message), [1])
+  const tool = handlers.get('qbank_save')
+  const args = { questions: [{ number: '3', stem: '请证明', figures: [[.1, .1, .7, .5]] }, { number: '5', stem: '计算 $x^2$。', review: '公式待核对' }] }
+  await assert.rejects(tool.execute({ ...args, message: 0 }, exec), /当前会话/)
+  const result = await tool.execute(args, exec)
+  assert.deepEqual(await tool.execute(args, exec), result)
+  assert.deepEqual(result.map(entry => entry.number), ['3', '5'])
+  assert.ok(result.every(entry => entry.chapter === chapter.id))
+  assert.deepEqual([...recognized], ['owned'])
+  assert.equal(sqlite.question(result[0].id).sources[0].message, '1')
+  assert.deepEqual(tool.output.presentationMeta(args, result).questions, result)
+
+  // Open AI tools: manage_folders, check_duplicates, get_question, update_question
+  assert.ok(handlers.has('qbank_manage_folders'))
+  assert.ok(handlers.has('qbank_check_duplicates'))
+  assert.ok(handlers.has('qbank_get_question'))
+  assert.ok(handlers.has('qbank_update_question'))
+  const mf = JSON.parse(handlers.get('qbank_manage_folders').execute({
+    paths: [{ subject: '数学', book: '七年级上册', chapter: '第1章 有理数' }],
+  }, exec))
+  assert.equal(mf.created.length, 1)
+  const dups = JSON.parse(handlers.get('qbank_check_duplicates').execute({
+    chapter: chapter.id, stem: '计算 $x^2$。',
+  }, exec))
+  assert.ok(dups.some(d => d.id === result[1].id))
+  const updated = JSON.parse(handlers.get('qbank_update_question').execute({
+    id: result[1].id, chapter: mf.created[0].id, title: '代数求值',
+  }, exec))
+  assert.equal(updated.chapter, mf.created[0].id)
+  assert.equal(updated.code, '#001')
+})
+
