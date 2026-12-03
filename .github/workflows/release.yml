@@ -1,0 +1,66 @@
+name: Release to npm & GitHub
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Verify tag matches package.json version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          PKG_VERSION=$(node -p "require('./package.json').version")
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          if [ "$PKG_VERSION" != "$TAG_VERSION" ]; then
+            echo "Tag v$TAG_VERSION does not match package.json version $PKG_VERSION"
+            exit 1
+          fi
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Pack tarball for GitHub Release
+        run: npm pack
+
+      - name: Publish to npm
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -n "$NPM_TOKEN" ]; then
+            npm config set //registry.npmjs.org/:_authToken "$NPM_TOKEN"
+          fi
+          npm publish --provenance --access public --registry=https://registry.npmjs.org/
+
+      - name: Trigger npmmirror sync (China mirror)
+        continue-on-error: true
+        run: |
+          curl -fsSL -X PUT "https://registry-direct.npmmirror.com/dsh-question-bank/sync" || true
+
+      - name: Create GitHub Release with tarball
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dsh-question-bank-*.tgz --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dsh-question-bank-*.tgz \
+              --title "DSH 题库登记 $GITHUB_REF_NAME" \
+              --generate-notes
+          fi
