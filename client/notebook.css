@@ -2405,6 +2405,45 @@ body[data-ds-dark-theme] :is(.nb-root, .nb-sheet, .nb-result) {
   gap: 10px;
 }
 .nb-figure-item { display: grid; gap: 6px; justify-items: start; }
+.nb-figure-acts { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.nb-sub-disclosure {
+  margin-top: 2px;
+  padding-top: 10px;
+  border-top: 1px solid var(--nb-line);
+}
+.nb-sub-disclosure > summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  cursor: pointer;
+  padding: 7px 11px;
+  border-radius: 8px;
+  background: var(--nb-canvas);
+  border: 1px solid var(--nb-line);
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--nb-muted);
+  user-select: none;
+  transition: border-color var(--nb-ease), color var(--nb-ease);
+}
+.nb-sub-disclosure > summary::-webkit-details-marker { display: none; }
+.nb-sub-disclosure > summary:hover {
+  border-color: var(--nb-line-strong);
+  color: var(--nb-text-2);
+}
+.nb-sub-disclosure-hint {
+  font-size: 12px;
+  color: var(--nb-accent);
+  font-weight: 500;
+}
+.nb-sub-disclosure-body {
+  padding-top: 10px;
+  display: grid;
+  gap: 10px;
+}
 .nb-figure {
   position: relative;
   width: 100%;

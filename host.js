@@ -13,7 +13,48 @@ const int = description => ({ type: 'integer', description })
 const boolean = description => ({ type: 'boolean', description })
 const array = (items, description) => ({ type: 'array', items, description })
 const object = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false })
-const rect = array({ type: 'number' }, '四个 0–1 比例：[左, 上, 宽, 高]。必须真实对应原图；无法确定时省略。')
+const rect = array({ type: 'number' }, '四个 0–1000 整数坐标：[左x1, 上y1, 右x2, 下y2]（对照图片上的 0–1000 坐标标尺读取；须宁松勿紧，完整包住所有文字与箭头边界）。无法确定时省略。')
+
+export function toNormalizedBox(value, { pad = false } = {}) {
+  if (!Array.isArray(value) || value.length !== 4 || value.some(n => !Number.isFinite(n))) return value
+  let [a, b, c, d] = value
+  let left, top, width, height
+  if (Math.max(a, b, c, d) > 1.000001) {
+    // 0–1000 corner format [x1, y1, x2, y2] (also guard if model gave [x, y, w, h] where c <= a or d <= b)
+    const x1 = a / 1000
+    const y1 = b / 1000
+    const x2 = c > a ? c / 1000 : (a + c) / 1000
+    const y2 = d > b ? d / 1000 : (b + d) / 1000
+    left = x1
+    top = y1
+    width = x2 - x1
+    height = y2 - y1
+  } else {
+    // Legacy 0–1 format [left, top, width, height]
+    left = a
+    top = b
+    width = c
+    height = d
+  }
+  if (width <= 0 || height <= 0) return value
+  if (pad) {
+    const padX = Math.max(0.018, width * 0.05)
+    const padY = Math.max(0.014, height * 0.08)
+    const right = Math.min(1, left + width + padX)
+    const bottom = Math.min(1, top + height + padY)
+    left = Math.max(0, left - padX)
+    top = Math.max(0, top - padY)
+    width = Math.max(0.01, right - left)
+    height = Math.max(0.01, bottom - top)
+  } else {
+    left = Math.max(0, Math.min(1, left))
+    top = Math.max(0, Math.min(1, top))
+    width = Math.min(1 - left, width)
+    height = Math.min(1 - top, height)
+  }
+  const round = n => Math.round(n * 10000) / 10000
+  return [round(left), round(top), round(width), round(height)]
+}
 const diagramInput = object({
   svg: str('标准矢量 SVG 代码（含 xmlns 和 viewBox、白底、清晰黑线与规范标注，严禁包含 script/foreignObject/外部链接），用于还原去除倾斜、笔迹与学生辅助线后的纯净原题图形。'),
   caption: str('简短图注，例如 重绘几何图、数轴示意图'),
@@ -53,7 +94,7 @@ function directMessages(session) {
   return messages
 }
 
-function registerTools(ctx, store) {
+function registerTools(ctx, store, cleanPhotos) {
   const register = (toolName, description, parameters, schema, execute, present) => ctx.tools.register({
     name: toolName, description, parameters,
     execute,
@@ -152,6 +193,7 @@ function registerTools(ctx, store) {
         throw new NotebookError('每次可收录 1–30 道题。')
       }
       const photos = new Map()
+      const cleanSessionPhoto = cleanPhotos?.get(session.id)
       const questions = []
       for (const question of args.questions) {
         exec.signal.throwIfAborted()
@@ -160,12 +202,27 @@ function registerTools(ctx, store) {
           const index = question.image ?? (message.images.length === 1 ? 1 : undefined)
           if (!Number.isInteger(index) || index < 1 || !message.images[index - 1]) throw new NotebookError('请指定每题使用的有效图片序号。')
           if (!photos.has(index)) {
-            const result = await ctx.attachments.readImage(message.images[index - 1], exec.signal)
-            photos.set(index, { ...result.ref, data: result.data })
+            if (index === 1 && cleanSessionPhoto) {
+              photos.set(index, cleanSessionPhoto)
+            } else {
+              const result = await ctx.attachments.readImage(message.images[index - 1], exec.signal)
+              photos.set(index, { ...result.ref, data: result.data })
+            }
           }
           photo = photos.get(index)
         }
-        questions.push({ ...question, photo, aiAnswer: Boolean(question.answer), aiAnalysis: Boolean(question.analysis) })
+        const region = question.region ? toNormalizedBox(question.region, { pad: true }) : undefined
+        const figures = Array.isArray(question.figures)
+          ? question.figures.map(box => toNormalizedBox(box, { pad: true }))
+          : undefined
+        questions.push({
+          ...question,
+          ...(region ? { region } : {}),
+          ...(figures ? { figures } : {}),
+          photo,
+          aiAnswer: Boolean(question.answer),
+          aiAnalysis: Boolean(question.analysis),
+        })
       }
       exec.signal.throwIfAborted()
       const overview = store.overview()
@@ -259,7 +316,7 @@ async function readJson(req, max) {
   }
 }
 
-function registerRoutes(ctx, store, directory) {
+function registerRoutes(ctx, store, directory, cleanPhotos) {
   let workspacePending
   const submitted = new Set()
 
@@ -413,6 +470,9 @@ function registerRoutes(ctx, store, directory) {
     }
     const photo = input.photo
     if (!photo || typeof photo.data !== 'string' || !['image/jpeg','image/png','image/webp','image/gif'].includes(photo.mediaType)) throw new NotebookError('请选择作业照片。')
+    const gridPhoto = input.gridPhoto && typeof input.gridPhoto.data === 'string' && ['image/jpeg','image/png','image/webp'].includes(input.gridPhoto.mediaType)
+      ? input.gridPhoto
+      : null
     const numbers = String(input.numbers ?? '').trim()
     if (numbers && !/^\d+(?:[、,，\s]+\d+)*$/.test(numbers)) throw new NotebookError('请用逗号分隔题号，例如 3，5。')
     const note = String(input.note ?? '').trim().slice(0, 1000)
@@ -423,12 +483,29 @@ function registerRoutes(ctx, store, directory) {
     await applySessionModel(agent, preferences)
     agent.ctx.tools.restrict({ allow: ['qbank_context', 'qbank_check_duplicates', 'qbank_save'] })
     submitted.add(sessionId)
+    // Stash clean original photo so SQLite saves the unmarked original while AI reads the ruler-gridded copy
+    if (gridPhoto && cleanPhotos) {
+      try {
+        const ref = await ctx.attachments.saveImage({
+          mediaType: photo.mediaType,
+          data: Buffer.from(photo.data, 'base64'),
+          name: photo.name || 'source.png',
+        })
+        const stored = await ctx.attachments.readImage(ref)
+        if (cleanPhotos.size >= 24) cleanPhotos.delete(cleanPhotos.keys().next().value)
+        cleanPhotos.set(sessionId, { ...stored.ref, data: stored.data })
+      } catch {}
+    }
+    const useGrid = Boolean(gridPhoto && cleanPhotos?.has(sessionId))
     const title = (chapter ? chapter.name : 'AI 自动归类') + ' · ' + (numbers ? '第 ' + numbers + ' 题' : '智能录题')
     await controller.rename({ sessionId, title })
     const chapterInstruction = chapter
       ? '目标章节已手动指定为「' + chapter.name + '」，调用 qbank_save 时请传入 chapter="' + chapter.id + '"。'
       : '章节归属由你自动判断：先用 qbank_context 查看现有目录（depth=2 为章节）。若题目明确属于某个现有章节，在对应题目的 chapter 字段填入该章节 id；若现有目录为空或没有对应章节，请务必将顶层和该题的 chapter 均设为 ""（空字符串，存入「未归类」），不要强行归入无关章节。'
     const redrawEnabled = input.redrawDirtyDiagrams !== undefined ? Boolean(input.redrawDirtyDiagrams) : (preferences.redrawDirtyDiagrams !== false)
+    const gridHint = useGrid
+      ? '坐标标尺说明：所附图片边缘叠加了 0–1000 蓝色辅助标尺和每 100 格淡蓝网格线（仅用于精准定位，不属于原题内容）。填写 region 和 figures 时，请直接对照标尺刻度给出 [左x1, 上y1, 右x2, 下y2]（0–1000 整数），务必完整包住图形的所有方框、箭头、回环线与顶点字母，宁松勿紧，不要包含无关题干文字。'
+      : '填写 region 和 figures 时，请使用 [左x1, 上y1, 右x2, 下y2]（0–1000 整数），完整包住图形边界，宁松勿紧。'
     const diagramInstruction = redrawEnabled
       ? '图形净化兜底：如果题目带几何图、数轴、函数图、流程图或表格，且原图存在【拍照倾斜、学生手绘辅助线、手写标注/涂鸦或重影反光】，请保留原图来源的同时，用清晰规范的矢量 SVG 代码在 diagrams 字段中重绘一版去除手写笔迹与学生辅助线的纯净原题图形（白底黑线、明确 viewBox、规范字母标注，并在 reason 说明重绘原因，review 提醒老师核对重绘图）；若原图本身干净端正，仅用 figures 框选即可。纯文字题 figures 与 diagrams 均留空。'
       : '仅当题目本身含几何图/数轴/函数图/流程图/表格时填写 figures 区域，纯文字题 figures 留空。'
@@ -438,14 +515,16 @@ function registerRoutes(ctx, store, directory) {
       numbers ? '仅收录原卷第 ' + numbers + ' 题。' : '收录图片中的全部题目。',
       ...[['tags','推荐知识点'],['answer','生成答案'],['analysis','生成解析'],['figures','框选附图']].map(([key,label]) => label + '：' + (input[key] === true ? '是' : '否')),
       ...(note ? ['补充说明：' + note] : []),
+      gridHint,
       '抗干扰要求：照片可能存在倾斜、阴影、学生手写作答、红笔批改或边缘注释。请忽略所有学生手写痕迹，只忠实还原原始印刷题干与选项；若笔迹遮挡导致个别符号无法确认，用【待核对】标出并在 review 中说明。',
       diagramInstruction,
       '执行步骤：1）先调用 qbank_context 查看现有目录与图片；2）针对识别出的每道题，先按目标章节/章节标签/知识点缩小范围，调用 qbank_check_duplicates 判断题库中是否已有完全相同的题目；3）再调用 qbank_save 提交结构化题目（重复题会自动合并来源或由你跳过说明）。',
       '每题务必填写简明中文标题 title 和题型 type，公式用 LaTeX。最后简短汇报保存的编号、是否命中重复题以及是否进行了矢量重绘。',
     ].join('\n')
+    const promptImage = useGrid ? gridPhoto : photo
     try {
       await controller.prompt({ sessionId, mode: 'queue', requestId: randomUUID(), content: [
-        { type: 'text', text: prompt }, { type: 'image', mediaType: photo.mediaType, data: photo.data },
+        { type: 'text', text: prompt }, { type: 'image', mediaType: promptImage.mediaType, data: promptImage.data },
       ] }, new AbortController().signal)
     } catch (error) {
       const msg = error?.message ?? ''
@@ -540,7 +619,7 @@ function registerRoutes(ctx, store, directory) {
     }
     try {
       const action = new URL(req.url, 'http://localhost').searchParams.get('action')
-      const input = await readJson(req, action === 'restore' ? maxBackup : 12 * 1024 * 1024)
+      const input = await readJson(req, action === 'restore' ? maxBackup : 20 * 1024 * 1024)
       if (!input || typeof input !== 'object' || Array.isArray(input)) throw new NotebookError('请求内容无效。')
       let result
       switch (action) {
@@ -646,7 +725,8 @@ export function apply(ctx) {
   const home = process.env.DSH_HOME || join(homedir(), '.dsh')
   const directory = join(home, 'plugins-data', name)
   const store = openNotebook(join(directory, 'question-bank.sqlite'))
-  ctx.on('dispose', () => store.close())
-  registerTools(ctx, store)
-  registerRoutes(ctx, store, directory)
+  const cleanPhotos = new Map()
+  ctx.on('dispose', () => { cleanPhotos.clear(); store.close() })
+  registerTools(ctx, store, cleanPhotos)
+  registerRoutes(ctx, store, directory, cleanPhotos)
 }

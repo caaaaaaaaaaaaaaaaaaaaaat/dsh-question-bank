@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { apply } from '../host.js'
+import { apply, toNormalizedBox } from '../host.js'
 import { openNotebook } from '../store.js'
 
 test('registered save tool resolves only images owned by the current session', async t => {
@@ -73,5 +73,24 @@ test('registered save tool resolves only images owned by the current session', a
   }, exec))
   assert.equal(updated.chapter, mf.created[0].id)
   assert.equal(updated.code, '#001')
+})
+
+test('toNormalizedBox converts 0-1000 corners and legacy 0-1 boxes with safe padding', () => {
+  // Exact conversion without padding
+  assert.deepEqual(toNormalizedBox([130, 765, 540, 830]), [0.13, 0.765, 0.41, 0.065])
+  // Padded conversion expands slightly to prevent clipping arrows/letters
+  const padded = toNormalizedBox([130, 765, 540, 830], { pad: true })
+  assert.ok(padded[0] < 0.13 && padded[1] < 0.765)
+  assert.ok(padded[0] + padded[2] > 0.54 && padded[1] + padded[3] > 0.83)
+  // Clamping near edges stays within [0, 1]
+  const clamped = toNormalizedBox([5, 10, 995, 990], { pad: true })
+  assert.equal(clamped[0], 0)
+  assert.equal(clamped[1], 0)
+  assert.equal(clamped[0] + clamped[2], 1)
+  assert.equal(clamped[1] + clamped[3], 1)
+  // Legacy 0-1 [left, top, width, height] backward compatibility
+  assert.deepEqual(toNormalizedBox([0.1, 0.2, 0.5, 0.3]), [0.1, 0.2, 0.5, 0.3])
+  const paddedLegacy = toNormalizedBox([0.1, 0.2, 0.5, 0.3], { pad: true })
+  assert.ok(paddedLegacy[0] < 0.1 && paddedLegacy[1] < 0.2 && paddedLegacy[2] > 0.5 && paddedLegacy[3] > 0.3)
 })
 

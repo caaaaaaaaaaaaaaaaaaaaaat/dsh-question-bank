@@ -102,6 +102,100 @@ window.__ModuleLoader__.load({
       return reply.data
     }
 
+    async function buildGridPhoto(file) {
+      if (!file || typeof document === 'undefined') return null
+      const objectUrl = URL.createObjectURL(file)
+      try {
+        const img = await new Promise((resolve, reject) => {
+          const el = new Image()
+          el.onload = () => resolve(el)
+          el.onerror = () => reject(new Error('grid image load failed'))
+          el.src = objectUrl
+        })
+        const nw = img.naturalWidth || img.width
+        const nh = img.naturalHeight || img.height
+        if (!nw || !nh) return null
+        const maxSide = 1600
+        const scale = Math.min(1, maxSide / Math.max(nw, nh))
+        const w = Math.max(1, Math.round(nw * scale))
+        const h = Math.max(1, Math.round(nh * scale))
+        const canvas = document.createElement('canvas')
+        canvas.width = w
+        canvas.height = h
+        const g = canvas.getContext('2d')
+        if (!g) return null
+        g.fillStyle = '#ffffff'
+        g.fillRect(0, 0, w, h)
+        g.drawImage(img, 0, 0, w, h)
+
+        // Subtle 50-unit minor gridlines
+        g.save()
+        g.strokeStyle = 'rgba(37, 99, 235, 0.11)'
+        g.lineWidth = 1
+        g.setLineDash([4, 4])
+        for (let t = 50; t < 1000; t += 100) {
+          const x = Math.round((t / 1000) * w) + 0.5
+          const y = Math.round((t / 1000) * h) + 0.5
+          g.beginPath(); g.moveTo(x, 0); g.lineTo(x, h); g.stroke()
+          g.beginPath(); g.moveTo(0, y); g.lineTo(w, y); g.stroke()
+        }
+        g.restore()
+
+        // Crisp 100-unit major gridlines
+        g.save()
+        g.strokeStyle = 'rgba(37, 99, 235, 0.28)'
+        g.lineWidth = Math.max(1, Math.round(Math.min(w, h) / 900))
+        for (let t = 100; t < 1000; t += 100) {
+          const x = Math.round((t / 1000) * w) + 0.5
+          const y = Math.round((t / 1000) * h) + 0.5
+          g.beginPath(); g.moveTo(x, 0); g.lineTo(x, h); g.stroke()
+          g.beginPath(); g.moveTo(0, y); g.lineTo(w, y); g.stroke()
+        }
+        g.restore()
+
+        // Crisp high-contrast 0–1000 ruler ticks along all 4 edges
+        const fontSize = Math.max(11, Math.min(18, Math.round(Math.min(w, h) * 0.017)))
+        g.save()
+        g.font = '700 ' + fontSize + 'px system-ui, -apple-system, sans-serif'
+        g.textAlign = 'center'
+        g.textBaseline = 'middle'
+        const padX = Math.round(fontSize * 0.32)
+        const boxH = Math.round(fontSize * 1.28)
+        const drawTag = (label, cx, cy) => {
+          const tw = g.measureText(label).width
+          const bw = Math.ceil(tw + padX * 2)
+          const bx = Math.max(2, Math.min(w - bw - 2, Math.round(cx - bw / 2)))
+          const by = Math.max(2, Math.min(h - boxH - 2, Math.round(cy - boxH / 2)))
+          g.fillStyle = 'rgba(255, 255, 255, 0.88)'
+          g.fillRect(bx, by, bw, boxH)
+          g.strokeStyle = 'rgba(37, 99, 235, 0.55)'
+          g.lineWidth = 1
+          g.strokeRect(bx + 0.5, by + 0.5, bw - 1, boxH - 1)
+          g.fillStyle = '#1d4ed8'
+          g.fillText(label, bx + bw / 2, by + boxH / 2 + 0.5)
+        }
+        for (let t = 100; t < 1000; t += 100) {
+          const label = String(t)
+          const x = (t / 1000) * w
+          const y = (t / 1000) * h
+          drawTag(label, x, boxH / 2 + 3)
+          drawTag(label, x, h - boxH / 2 - 3)
+          const tw = g.measureText(label).width + padX * 2
+          drawTag(label, tw / 2 + 3, y)
+          drawTag(label, w - tw / 2 - 3, y)
+        }
+        g.restore()
+
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.86)
+        const base64 = dataUrl.split(',')[1]
+        return base64 ? { mediaType: 'image/jpeg', data: base64 } : null
+      } catch {
+        return null
+      } finally {
+        URL.revokeObjectURL(objectUrl)
+      }
+    }
+
     function Sheet({ title, close, className = '', children }) {
       const ref = useRef(null)
       useEffect(() => {
@@ -300,6 +394,7 @@ window.__ModuleLoader__.load({
       const [edit, setEdit] = useState(null)
       const [compare, setCompare] = useState(false)
       const [figureMode, setFigureMode] = useState(false)
+      const [replaceIndex, setReplaceIndex] = useState(null)
       const [add, setAdd] = useState(false)
       const [redrawOpen, setRedrawOpen] = useState(false)
       const [confirmDelete, setConfirmDelete] = useState(false)
@@ -312,6 +407,12 @@ window.__ModuleLoader__.load({
         setEdit({ ...item, chapter: item.chapter ?? '', tags: item.tags.join('、'), diagrams: item.diagrams ?? [] })
         setCompare(withPhoto)
       }
+      function startRecrop(index = null) {
+        if (!edit) enterEdit(true)
+        else setCompare(true)
+        setReplaceIndex(index !== null ? index : (figures.length === 1 ? 0 : null))
+        setFigureMode(true)
+      }
       async function save(markDone) {
         const patch = {
           chapter: edit.chapter || null, title: edit.title, stem: edit.stem, type: edit.type,
@@ -322,6 +423,7 @@ window.__ModuleLoader__.load({
         if (await mutate('update', { id: item.id, revision: edit.revision, patch }, markDone ? '已保存并标记为已核对。' : '题目已保存。')) {
           setEdit(null)
           setFigureMode(false)
+          setReplaceIndex(null)
           refresh()
         }
       }
@@ -350,10 +452,25 @@ window.__ModuleLoader__.load({
           compare && source && h('div', { className: 'nb-card nb-original' },
             h('div', { className: 'nb-card-head' },
               h('div', { className: 'nb-card-title' }, h(Icon, { name: 'image', size: 15 }), h('h3', null, '来源原图')),
-              edit && figures.length < 8 && btn(h(Fragment, null, h(Icon, { name: 'crop', size: 14 }), figureMode ? '取消框选' : '框选附图'),
-                () => setFigureMode(!figureMode), { className: figureMode ? 'nb-primary nb-btn-sm' : 'nb-btn-soft nb-btn-sm' })),
-            figureMode && h('p', { className: 'nb-inline-tip' }, '在原图上按住左键拖拽选框，松开后自动截取为附图。'),
-            h(SourcePhoto, { source, figureMode, onFigure: box => { field('figures', [...figures, box]); setFigureMode(false) } })),
+              edit && (figures.length < 8 || replaceIndex !== null) && btn(h(Fragment, null, h(Icon, { name: 'crop', size: 14 }), figureMode ? '取消框选' : '框选附图'),
+                () => { setFigureMode(!figureMode); if (figureMode) setReplaceIndex(null) },
+                { className: figureMode ? 'nb-primary nb-btn-sm' : 'nb-btn-soft nb-btn-sm' })),
+            figureMode && h('p', { className: 'nb-inline-tip' },
+              replaceIndex !== null
+                ? '在原图上按住左键拖拽新选框，松开后将替换对应附图，完成后点击「保存修改」。'
+                : '在原图上按住左键拖拽选框，松开后自动截取为附图，完成后点击「保存修改」。'),
+            h(SourcePhoto, {
+              source, figureMode,
+              onFigure: box => {
+                if (replaceIndex !== null && replaceIndex >= 0 && replaceIndex < figures.length) {
+                  field('figures', figures.map((old, idx) => idx === replaceIndex ? box : old))
+                } else {
+                  field('figures', [...figures, box])
+                }
+                setFigureMode(false)
+                setReplaceIndex(null)
+              },
+            })),
 
           h('div', { className: 'nb-detail-main' },
             h('div', { className: 'nb-card nb-detail-card' },
@@ -388,7 +505,7 @@ window.__ModuleLoader__.load({
                 h('div', { className: 'nb-actions' },
                   h('button', { disabled: busy || !edit.stem.trim(), className: 'nb-primary' }, '保存修改'),
                   item.review && btn('保存并标记已核对', () => save(true), { className: 'nb-btn-soft', disabled: busy || !edit.stem.trim() }),
-                  btn('取消', () => { setEdit(null); setFigureMode(false) }, { className: 'nb-ghost-btn' })))
+                  btn('取消', () => { setEdit(null); setFigureMode(false); setReplaceIndex(null) }, { className: 'nb-ghost-btn' })))
                 : h(Fragment, null,
                   item.review && h('div', { className: 'nb-review-callout' },
                     h(Icon, { name: 'alert', size: 15 }),
@@ -416,16 +533,36 @@ window.__ModuleLoader__.load({
                       [diagram.caption, diagram.reason && ('（' + diagram.reason + '）')].filter(Boolean).join(' ')),
                     edit && btn('移除重绘图', () => field('diagrams', diagrams.filter((_, p) => index !== p)), { className: 'nb-btn-sm nb-ghost-btn' }))))),
 
-              /* 原图裁切附图 */
-              source && figures.length > 0 && h('div', { className: 'nb-figures-wrap' },
-                h('div', { className: 'nb-subhead' }, '原图裁切附图（' + figures.length + '）'),
-                h('div', { className: 'nb-figures' }, figures.map((box, index) =>
-                  h('div', { key: index, className: 'nb-figure-item' },
-                    h(Figure, {
-                      box, source, className: 'is-clickable', title: '点击放大查看',
-                      onClick: () => openLightbox({ title: '题目附图（点击可查看原图）', image: source.image, box, source }),
-                    }),
-                    edit && btn('移除', () => field('figures', figures.filter((_, position) => index !== position)), { className: 'nb-btn-sm nb-ghost-btn' }))))),
+              /* 原图裁切附图：已有 AI 矢量重绘图且非编辑态时默认折叠，避免重复杂乱；任何时候支持一键重新框选 */
+              source && figures.length > 0 && (diagrams.length > 0 && !edit
+                ? h('details', { className: 'nb-sub-disclosure' },
+                  h('summary', null,
+                    h('span', null, '原图裁切附图（' + figures.length + '）· 已由上方 AI 矢量图替代'),
+                    h('span', { className: 'nb-sub-disclosure-hint' }, '展开查看 / 重新框选')),
+                  h('div', { className: 'nb-sub-disclosure-body' },
+                    h('div', { className: 'nb-subhead-row' },
+                      h('span', { className: 'nb-muted' }, '如裁切偏差，可直接拖拽重新框选'),
+                      btn(h(Fragment, null, h(Icon, { name: 'crop', size: 13 }), '重新框选'), () => startRecrop(null), { className: 'nb-link-btn' })),
+                    h('div', { className: 'nb-figures' }, figures.map((box, index) =>
+                      h('div', { key: index, className: 'nb-figure-item' },
+                        h(Figure, {
+                          box, source, className: 'is-clickable', title: '点击放大查看',
+                          onClick: () => openLightbox({ title: '题目附图（点击可查看原图）', image: source.image, box, source }),
+                        }),
+                        figures.length > 1 && btn('重新框选此图', () => startRecrop(index), { className: 'nb-link-btn' }))))))
+                : h('div', { className: 'nb-figures-wrap' },
+                  h('div', { className: 'nb-subhead-row' },
+                    h('span', { className: 'nb-subhead' }, '原图裁切附图（' + figures.length + '）'),
+                    btn(h(Fragment, null, h(Icon, { name: 'crop', size: 13 }), '重新框选'), () => startRecrop(null), { className: 'nb-link-btn' })),
+                  h('div', { className: 'nb-figures' }, figures.map((box, index) =>
+                    h('div', { key: index, className: 'nb-figure-item' },
+                      h(Figure, {
+                        box, source, className: 'is-clickable', title: '点击放大查看',
+                        onClick: () => openLightbox({ title: '题目附图（点击可查看原图）', image: source.image, box, source }),
+                      }),
+                      edit && h('div', { className: 'nb-figure-acts' },
+                        btn('重新框选', () => startRecrop(index), { className: 'nb-btn-sm nb-btn-soft' }),
+                        btn('移除', () => field('figures', figures.filter((_, position) => index !== position)), { className: 'nb-btn-sm nb-ghost-btn' }))))))),
 
               source && !figures.length && !diagrams.length && !edit && h('div', { className: 'nb-collapsed-source' },
                 h('span', { className: 'nb-muted' }, '本题为纯文字题，已收纳来源原图。'),
@@ -791,19 +928,23 @@ window.__ModuleLoader__.load({
         setScanningUrl(holdPreview)
         try {
           if (file.size > 8 * 1024 * 1024) throw new Error('照片须小于 8 MB。')
-          const data = await new Promise((resolve, reject) => {
-            const reader = new FileReader()
-            reader.onload = () => resolve(reader.result.split(',')[1])
-            reader.onerror = () => reject(new Error('照片读取失败。'))
-            reader.readAsDataURL(file)
-          })
+          const [data, gridPhoto] = await Promise.all([
+            new Promise((resolve, reject) => {
+              const reader = new FileReader()
+              reader.onload = () => resolve(reader.result.split(',')[1])
+              reader.onerror = () => reject(new Error('照片读取失败。'))
+              reader.readAsDataURL(file)
+            }),
+            buildGridPhoto(file),
+          ])
           const result = await api('intake', {
             ...options,
             scopeMode,
             chapter: scopeMode === 'manual' ? chapterId : null,
             numbers: partial ? numbers : '',
             note: note.trim(),
-            photo: { mediaType: file.type, data },
+            photo: { mediaType: file.type, name: file.name, data },
+            ...(gridPhoto ? { gridPhoto } : {}),
           })
           setRows([])
           sessionStorage.setItem('qbank.lastIntake', result.sessionId)
