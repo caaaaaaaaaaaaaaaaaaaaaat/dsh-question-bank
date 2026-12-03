@@ -94,3 +94,33 @@ test('toNormalizedBox converts 0-1000 corners and legacy 0-1 boxes with safe pad
   assert.ok(paddedLegacy[0] < 0.1 && paddedLegacy[1] < 0.2 && paddedLegacy[2] > 0.5 && paddedLegacy[3] > 0.3)
 })
 
+test('qbank_save returns exact declared schema fields without extra keys', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'qbank-schema-'))
+  const previousHome = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  const handlers = new Map()
+  const disposers = []
+  apply({
+    on: (_name, fn) => disposers.push(fn),
+    effect: fn => fn(),
+    webServer: { register: () => () => {} },
+    tools: { register: tool => handlers.set(tool.name, tool) },
+    attachments: { async readImage(ref) { return { ref, data: Buffer.from('') } } },
+  })
+  t.after(() => {
+    disposers.forEach(dispose => dispose())
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    rmSync(home, { recursive: true, force: true })
+  })
+  const events = [{ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'save' }] } }]
+  const exec = { agent: { session: { id: 's1', inheritedEventCount: 0, seq: 1, eventAt: i => events[i] } }, signal: new AbortController().signal }
+  const tool = handlers.get('qbank_save')
+  const allowedKeys = new Set(Object.keys(tool.output.schema.items.properties))
+  const res = await tool.execute({ questions: [{ number: '1', stem: '2024的倒数是（）' }] }, exec)
+  assert.equal(res.length, 1)
+  for (const k of Object.keys(res[0])) {
+    assert.ok(allowedKeys.has(k), `Unexpected undeclared output key: ${k}`)
+  }
+})
+

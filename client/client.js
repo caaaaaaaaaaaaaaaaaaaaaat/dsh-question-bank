@@ -102,19 +102,206 @@ window.__ModuleLoader__.load({
       return reply.data
     }
 
-    async function buildGridPhoto(file) {
+    /* Detect pixel-exact diagram boxes via adaptive ink connected components and build a Set-of-Mark + 0–1000 ruler overlay */
+    async function buildIntakeOverlay(file) {
       if (!file || typeof document === 'undefined') return null
       const objectUrl = URL.createObjectURL(file)
       try {
         const img = await new Promise((resolve, reject) => {
           const el = new Image()
           el.onload = () => resolve(el)
-          el.onerror = () => reject(new Error('grid image load failed'))
+          el.onerror = () => reject(new Error('overlay image load failed'))
           el.src = objectUrl
         })
         const nw = img.naturalWidth || img.width
         const nh = img.naturalHeight || img.height
         if (!nw || !nh) return null
+
+        // 1) Downscaled analysis canvas (max 800px wide) for fast (~15ms) ink-box detection
+        const aw = Math.min(800, nw)
+        const ah = Math.max(1, Math.round(nh * (aw / nw)))
+        const ac = document.createElement('canvas')
+        ac.width = aw
+        ac.height = ah
+        const ag = ac.getContext('2d', { willReadFrequently: true })
+        let detectedFigures = []
+        let inkMask = null
+        if (ag) {
+          ag.fillStyle = '#ffffff'
+          ag.fillRect(0, 0, aw, ah)
+          ag.drawImage(img, 0, 0, aw, ah)
+          const { data } = ag.getImageData(0, 0, aw, ah)
+          const gray = new Uint8Array(aw * ah)
+          const integ = new Float64Array((aw + 1) * (ah + 1))
+          const stride = aw + 1
+          for (let y = 0; y < ah; y++) {
+            let rowSum = 0
+            for (let x = 0; x < aw; x++) {
+              const idx = y * aw + x
+              const p = idx * 4
+              const l = (data[p] * 77 + data[p + 1] * 150 + data[p + 2] * 29) >> 8
+              gray[idx] = l
+              rowSum += l
+              integ[(y + 1) * stride + (x + 1)] = integ[y * stride + (x + 1)] + rowSum
+            }
+          }
+          const r = 15
+          const marginX = Math.max(4, Math.round(aw * 0.015))
+          const marginY = Math.max(4, Math.round(ah * 0.015))
+          inkMask = new Uint8Array(aw * ah)
+          for (let y = marginY; y < ah - marginY; y++) {
+            const y1 = Math.max(0, y - r), y2 = Math.min(ah - 1, y + r)
+            for (let x = marginX; x < aw - marginX; x++) {
+              const x1 = Math.max(0, x - r), x2 = Math.min(aw - 1, x + r)
+              const area = (x2 - x1 + 1) * (y2 - y1 + 1)
+              const sum = integ[(y2 + 1) * stride + (x2 + 1)]
+                - integ[y1 * stride + (x2 + 1)]
+                - integ[(y2 + 1) * stride + x1]
+                + integ[y1 * stride + x1]
+              const l = gray[y * aw + x]
+              if (l < (sum / area) - 20 && l < 195) inkMask[y * aw + x] = 1
+            }
+          }
+          const visited = new Uint8Array(aw * ah)
+          const queue = new Int32Array(aw * ah)
+          const comps = []
+          for (let y = marginY; y < ah - marginY; y++) {
+            for (let x = marginX; x < aw - marginX; x++) {
+              const start = y * aw + x
+              if (!inkMask[start] || visited[start]) continue
+              let head = 0, tail = 0
+              queue[tail++] = start
+              visited[start] = 1
+              let minX = x, maxX = x, minY = y, maxY = y, count = 0, graySum = 0
+              while (head < tail) {
+                const cur = queue[head++]
+                const cx = cur % aw
+                const cy = (cur - cx) / aw
+                count++
+                graySum += gray[cur]
+                if (cx < minX) minX = cx
+                if (cx > maxX) maxX = cx
+                if (cy < minY) minY = cy
+                if (cy > maxY) maxY = cy
+                for (let dy = -1; dy <= 1; dy++) {
+                  const ny = cy + dy
+                  if (ny < 0 || ny >= ah) continue
+                  for (let dx = -1; dx <= 1; dx++) {
+                    if (!dx && !dy) continue
+                    const nx = cx + dx
+                    if (nx < 0 || nx >= aw) continue
+                    const ni = ny * aw + nx
+                    if (inkMask[ni] && !visited[ni]) {
+                      visited[ni] = 1
+                      queue[tail++] = ni
+                    }
+                  }
+                }
+              }
+              if (count < 4) continue
+              const bw = maxX - minX + 1
+              const bh = maxY - minY + 1
+              comps.push({
+                x1: minX, y1: minY, x2: maxX, y2: maxY, bw, bh,
+                area: count, meanGray: graySum / count, fill: count / (bw * bh),
+              })
+            }
+          }
+          const seeds = []
+          const smalls = []
+          for (const c of comps) {
+            if (c.bw > aw * 0.88 || c.bh > ah * 0.65) continue
+            const darkEnough = c.meanGray < 155
+            const isGraphic = darkEnough && (
+              (c.bw >= 44 && c.bh >= 5) ||
+              (c.bh >= 34 && c.bw >= 5) ||
+              (c.bw >= 28 && c.bh >= 22 && c.fill < 0.42)
+            )
+            if (isGraphic) seeds.push(c)
+            else if (c.bw < 44 && c.bh < 36 && c.meanGray < 175) smalls.push(c)
+          }
+          const sortedSmalls = [...smalls].sort((a, b) => a.y1 - b.y1)
+          const textLines = []
+          for (const s of sortedSmalls) {
+            const cy = (s.y1 + s.y2) / 2
+            let placed = null
+            for (const line of textLines) {
+              if (cy >= line.y1 - 4 && cy <= line.y2 + 4) { placed = line; break }
+            }
+            if (placed) {
+              placed.x1 = Math.min(placed.x1, s.x1)
+              placed.x2 = Math.max(placed.x2, s.x2)
+              placed.y1 = Math.min(placed.y1, s.y1)
+              placed.y2 = Math.max(placed.y2, s.y2)
+              placed.items.push(s)
+            } else {
+              textLines.push({ x1: s.x1, y1: s.y1, x2: s.x2, y2: s.y2, items: [s] })
+            }
+          }
+          const lineOf = new Map()
+          const wideLineSmalls = new Set()
+          for (const line of textLines) {
+            const isWide = (line.x2 - line.x1) > aw * 0.44 && line.items.length >= 10
+            for (const it of line.items) {
+              lineOf.set(it, line)
+              if (isWide) wideLineSmalls.add(it)
+            }
+          }
+          const clusters = seeds.map(s => ({ x1: s.x1, y1: s.y1, x2: s.x2, y2: s.y2 }))
+          let merged = true
+          while (merged) {
+            merged = false
+            for (let i = 0; i < clusters.length; i++) {
+              for (let j = i + 1; j < clusters.length; j++) {
+                const a = clusters[i], b = clusters[j]
+                const gapX = Math.max(0, Math.max(a.x1, b.x1) - Math.min(a.x2, b.x2))
+                const gapY = Math.max(0, Math.max(a.y1, b.y1) - Math.min(a.y2, b.y2))
+                if (gapX <= 36 && gapY <= 24) {
+                  a.x1 = Math.min(a.x1, b.x1); a.y1 = Math.min(a.y1, b.y1)
+                  a.x2 = Math.max(a.x2, b.x2); a.y2 = Math.max(a.y2, b.y2)
+                  clusters.splice(j, 1)
+                  merged = true
+                  break
+                }
+              }
+              if (merged) break
+            }
+          }
+          const round4 = n => Math.round(n * 10000) / 10000
+          for (const cl of clusters) {
+            if ((cl.x2 - cl.x1) < 42 && (cl.y2 - cl.y1) < 34) continue
+            const baseX1 = cl.x1, baseX2 = cl.x2
+            const absorbed = new Set()
+            for (let pass = 0; pass < 2; pass++) {
+              for (const s of smalls) {
+                if (absorbed.has(s)) continue
+                const inside = s.x1 >= cl.x1 - 4 && s.x2 <= cl.x2 + 4 && s.y1 >= cl.y1 - 4 && s.y2 <= cl.y2 + 4
+                if (!inside) {
+                  if (wideLineSmalls.has(s)) continue
+                  const ln = lineOf.get(s)
+                  if (ln && (ln.x1 < baseX1 - 36 || ln.x2 > baseX2 + 36) && ln.items.length >= 6) continue
+                }
+                const gapX = Math.max(0, Math.max(cl.x1, s.x1) - Math.min(cl.x2, s.x2))
+                const gapY = Math.max(0, Math.max(cl.y1, s.y1) - Math.min(cl.y2, s.y2))
+                if (inside || (gapX <= 16 && gapY <= 16 && s.x1 >= baseX1 - 24 && s.x2 <= baseX2 + 24)) {
+                  absorbed.add(s)
+                  cl.x1 = Math.min(cl.x1, s.x1); cl.y1 = Math.min(cl.y1, s.y1)
+                  cl.x2 = Math.max(cl.x2, s.x2); cl.y2 = Math.max(cl.y2, s.y2)
+                }
+              }
+            }
+            const padX = 10, padY = 8
+            const x1 = Math.max(0, cl.x1 - padX) / aw
+            const y1 = Math.max(0, cl.y1 - padY) / ah
+            const x2 = Math.min(aw, cl.x2 + padX) / aw
+            const y2 = Math.min(ah, cl.y2 + padY) / ah
+            detectedFigures.push({ box: [round4(x1), round4(y1), round4(x2 - x1), round4(y2 - y1)] })
+          }
+          detectedFigures.sort((a, b) => a.box[1] - b.box[1] || a.box[0] - b.box[0])
+          detectedFigures = detectedFigures.slice(0, 16).map((f, idx) => ({ id: 'F' + (idx + 1), box: f.box }))
+        }
+
+        // 2) Render marked copy for AI (max 1600px side, exact same aspect ratio)
         const maxSide = 1600
         const scale = Math.min(1, maxSide / Math.max(nw, nh))
         const w = Math.max(1, Math.round(nw * scale))
@@ -128,47 +315,31 @@ window.__ModuleLoader__.load({
         g.fillRect(0, 0, w, h)
         g.drawImage(img, 0, 0, w, h)
 
-        // Subtle 50-unit minor gridlines
+        // Subtle 0–1000 fallback gridlines & edge ticks (lighter when red SoM boxes exist)
+        const gridAlpha = detectedFigures.length ? 0.16 : 0.28
         g.save()
-        g.strokeStyle = 'rgba(37, 99, 235, 0.11)'
-        g.lineWidth = 1
-        g.setLineDash([4, 4])
-        for (let t = 50; t < 1000; t += 100) {
-          const x = Math.round((t / 1000) * w) + 0.5
-          const y = Math.round((t / 1000) * h) + 0.5
-          g.beginPath(); g.moveTo(x, 0); g.lineTo(x, h); g.stroke()
-          g.beginPath(); g.moveTo(0, y); g.lineTo(w, y); g.stroke()
-        }
-        g.restore()
-
-        // Crisp 100-unit major gridlines
-        g.save()
-        g.strokeStyle = 'rgba(37, 99, 235, 0.28)'
-        g.lineWidth = Math.max(1, Math.round(Math.min(w, h) / 900))
+        g.strokeStyle = 'rgba(37, 99, 235, ' + gridAlpha + ')'
+        g.lineWidth = Math.max(1, Math.round(Math.min(w, h) / 950))
         for (let t = 100; t < 1000; t += 100) {
           const x = Math.round((t / 1000) * w) + 0.5
           const y = Math.round((t / 1000) * h) + 0.5
           g.beginPath(); g.moveTo(x, 0); g.lineTo(x, h); g.stroke()
           g.beginPath(); g.moveTo(0, y); g.lineTo(w, y); g.stroke()
         }
-        g.restore()
-
-        // Crisp high-contrast 0–1000 ruler ticks along all 4 edges
-        const fontSize = Math.max(11, Math.min(18, Math.round(Math.min(w, h) * 0.017)))
-        g.save()
+        const fontSize = Math.max(11, Math.min(17, Math.round(Math.min(w, h) * 0.016)))
         g.font = '700 ' + fontSize + 'px system-ui, -apple-system, sans-serif'
         g.textAlign = 'center'
         g.textBaseline = 'middle'
-        const padX = Math.round(fontSize * 0.32)
-        const boxH = Math.round(fontSize * 1.28)
-        const drawTag = (label, cx, cy) => {
+        const padX = Math.round(fontSize * 0.3)
+        const boxH = Math.round(fontSize * 1.25)
+        const drawRulerTag = (label, cx, cy) => {
           const tw = g.measureText(label).width
           const bw = Math.ceil(tw + padX * 2)
           const bx = Math.max(2, Math.min(w - bw - 2, Math.round(cx - bw / 2)))
           const by = Math.max(2, Math.min(h - boxH - 2, Math.round(cy - boxH / 2)))
-          g.fillStyle = 'rgba(255, 255, 255, 0.88)'
+          g.fillStyle = 'rgba(255, 255, 255, 0.86)'
           g.fillRect(bx, by, bw, boxH)
-          g.strokeStyle = 'rgba(37, 99, 235, 0.55)'
+          g.strokeStyle = 'rgba(37, 99, 235, 0.45)'
           g.lineWidth = 1
           g.strokeRect(bx + 0.5, by + 0.5, bw - 1, boxH - 1)
           g.fillStyle = '#1d4ed8'
@@ -178,17 +349,70 @@ window.__ModuleLoader__.load({
           const label = String(t)
           const x = (t / 1000) * w
           const y = (t / 1000) * h
-          drawTag(label, x, boxH / 2 + 3)
-          drawTag(label, x, h - boxH / 2 - 3)
+          drawRulerTag(label, x, boxH / 2 + 3)
+          drawRulerTag(label, x, h - boxH / 2 - 3)
           const tw = g.measureText(label).width + padX * 2
-          drawTag(label, tw / 2 + 3, y)
-          drawTag(label, w - tw / 2 - 3, y)
+          drawRulerTag(label, tw / 2 + 3, y)
+          drawRulerTag(label, w - tw / 2 - 3, y)
         }
         g.restore()
 
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.86)
+        // 3) Draw crisp red Set-of-Mark boxes [F1], [F2]... placing each badge in the cleanest empty whitespace
+        if (detectedFigures.length) {
+          const tagFont = Math.max(15, Math.min(24, Math.round(Math.min(w, h) * 0.022)))
+          const tagH = Math.round(tagFont * 1.35)
+          const strokeW = Math.max(2, Math.round(Math.min(w, h) / 360))
+          const inkDensity = (bx, by, bw, bh) => {
+            if (!inkMask) return 0
+            const sx1 = Math.max(0, Math.floor((bx / w) * aw))
+            const sy1 = Math.max(0, Math.floor((by / h) * ah))
+            const sx2 = Math.min(aw - 1, Math.ceil(((bx + bw) / w) * aw))
+            const sy2 = Math.min(ah - 1, Math.ceil(((by + bh) / h) * ah))
+            if (sx2 <= sx1 || sy2 <= sy1) return 1e9
+            let hits = 0
+            for (let yy = sy1; yy <= sy2; yy++) {
+              for (let xx = sx1; xx <= sx2; xx++) hits += inkMask[yy * aw + xx]
+            }
+            return hits
+          }
+          g.save()
+          g.font = '700 ' + tagFont + 'px system-ui, -apple-system, sans-serif'
+          g.textAlign = 'center'
+          g.textBaseline = 'middle'
+          for (const f of detectedFigures) {
+            const [bl, bt, bwN, bhN] = f.box
+            const rx = Math.round(bl * w)
+            const ry = Math.round(bt * h)
+            const rw = Math.round(bwN * w)
+            const rh = Math.round(bhN * h)
+            g.strokeStyle = '#dc2626'
+            g.lineWidth = strokeW
+            g.strokeRect(rx + 0.5, ry + 0.5, rw - 1, rh - 1)
+            const tagW = Math.ceil(g.measureText(f.id).width + tagFont * 0.9)
+            // Candidate badge placements: right-middle, left-middle, bottom-right, top-right
+            const candidates = [
+              { x: rx + rw + 6, y: ry + Math.round((rh - tagH) / 2) },
+              { x: rx - tagW - 6, y: ry + Math.round((rh - tagH) / 2) },
+              { x: rx + rw - tagW, y: ry + rh + 4 },
+              { x: rx, y: ry - tagH - 4 },
+            ].filter(c => c.x >= 4 && c.y >= 4 && c.x + tagW <= w - 4 && c.y + tagH <= h - 4)
+            let best = candidates[0] || { x: Math.max(4, rx), y: Math.max(4, ry) }
+            let bestInk = Infinity
+            for (const c of candidates) {
+              const d = inkDensity(c.x, c.y, tagW, tagH)
+              if (d < bestInk) { bestInk = d; best = c }
+            }
+            g.fillStyle = '#dc2626'
+            g.fillRect(best.x, best.y, tagW, tagH)
+            g.fillStyle = '#ffffff'
+            g.fillText(f.id, best.x + tagW / 2, best.y + tagH / 2 + 1)
+          }
+          g.restore()
+        }
+
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.88)
         const base64 = dataUrl.split(',')[1]
-        return base64 ? { mediaType: 'image/jpeg', data: base64 } : null
+        return base64 ? { markedPhoto: { mediaType: 'image/jpeg', data: base64 }, detectedFigures } : null
       } catch {
         return null
       } finally {
@@ -928,14 +1152,14 @@ window.__ModuleLoader__.load({
         setScanningUrl(holdPreview)
         try {
           if (file.size > 8 * 1024 * 1024) throw new Error('照片须小于 8 MB。')
-          const [data, gridPhoto] = await Promise.all([
+          const [data, overlay] = await Promise.all([
             new Promise((resolve, reject) => {
               const reader = new FileReader()
               reader.onload = () => resolve(reader.result.split(',')[1])
               reader.onerror = () => reject(new Error('照片读取失败。'))
               reader.readAsDataURL(file)
             }),
-            buildGridPhoto(file),
+            buildIntakeOverlay(file),
           ])
           const result = await api('intake', {
             ...options,
@@ -944,7 +1168,7 @@ window.__ModuleLoader__.load({
             numbers: partial ? numbers : '',
             note: note.trim(),
             photo: { mediaType: file.type, name: file.name, data },
-            ...(gridPhoto ? { gridPhoto } : {}),
+            ...(overlay?.markedPhoto ? { markedPhoto: overlay.markedPhoto, detectedFigures: overlay.detectedFigures } : {}),
           })
           setRows([])
           sessionStorage.setItem('qbank.lastIntake', result.sessionId)

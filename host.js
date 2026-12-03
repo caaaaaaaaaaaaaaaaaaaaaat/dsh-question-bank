@@ -13,7 +13,7 @@ const int = description => ({ type: 'integer', description })
 const boolean = description => ({ type: 'boolean', description })
 const array = (items, description) => ({ type: 'array', items, description })
 const object = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false })
-const rect = array({ type: 'number' }, '四个 0–1000 整数坐标：[左x1, 上y1, 右x2, 下y2]（对照图片上的 0–1000 坐标标尺读取；须宁松勿紧，完整包住所有文字与箭头边界）。无法确定时省略。')
+const rect = array({ type: 'number' }, '四个 0–1000 整数坐标：[左x1, 上y1, 右x2, 下y2]（直接对照图片上的 0–1000 蓝色刻度线读取，切勿用像素尺寸换算；宁松勿紧）。若已通过 figureIds 指定红框编号则无需填写。')
 
 export function toNormalizedBox(value, { pad = false } = {}) {
   if (!Array.isArray(value) || value.length !== 4 || value.some(n => !Number.isFinite(n))) return value
@@ -68,7 +68,8 @@ const questionInput = object({
   stem: str('忠实转录原始印刷题干和选项，忽略学生手写笔迹与批改。公式用 $…$ 或 $$…$$。看不清用【待核对】标出。'),
   image: int('题目所用图片，以所选用户消息里的图片顺序从 1 开始。单图默认 1。'),
   region: rect,
-  figures: array(rect, '仅当题目本身包含几何图、函数图、数轴、流程图、表格等图形时填写独立区域框；纯文字题不要填。'),
+  figureIds: array(str('图片上红色候选框编号，如 F1、F2'), '优先使用！当图片上已有红色候选框 F1/F2… 准确包住本题配图时，直接填入对应编号（如 ["F1"]）即可像素级精准裁图，无需手填 figures。纯文字题不要填。'),
+  figures: array(rect, '仅当题目含图形且图片上没有对应红框（或红框遗漏/不全）时手动填写 0–1000 坐标；已填 figureIds 时无需重复填；纯文字题不要填。'),
   diagrams: array(diagramInput, '当原题图形存在学生手绘辅助线、涂鸦注释或严重倾斜反光时，用标准 SVG 代码重绘的纯净矢量原图。原图干净清晰时可省略。'),
   tags: array(str('知识点'), '只在收录偏好开启或老师本次要求时填写。'),
   answer: str('参考答案，只在偏好开启或老师本次要求时填写。'),
@@ -109,9 +110,15 @@ function registerTools(ctx, store, cleanPhotos) {
     '操作题库登记前先调用。返回现有教学目录（学科/教材/章节及 ID）、各章节题量、录题偏好及当前会话最近用户图片的消息序号。所有会话均可使用题库登记工具。',
     object({}), { type: 'string' }, (_args, exec) => {
       const overview = store.overview()
+      const cleanEntry = cleanPhotos?.get(exec.agent.session.id)
       const images = directMessages(exec.agent.session).filter(message => message.images.length).map(message => ({
         message: message.seq,
-        images: message.images.map(({ name, width, height }, index) => ({ index: index + 1, name: name ?? '', width, height })),
+        images: message.images.map(({ name, width, height }, index) => ({
+          index: index + 1,
+          name: name ?? '',
+          // When normalized 0-1000 ruler / SoM boxes are active on image 1, expose 1000x1000 coordinate space so models never mis-divide internal resized pixels by raw pixel dimensions
+          ...(index === 0 && cleanEntry ? { coordinateScale: 1000, detectedFigures: [...cleanEntry.detectedFigures.keys()] } : { width, height }),
+        })),
       }))
       return JSON.stringify({ ...overview, images })
     })
@@ -193,7 +200,9 @@ function registerTools(ctx, store, cleanPhotos) {
         throw new NotebookError('每次可收录 1–30 道题。')
       }
       const photos = new Map()
-      const cleanSessionPhoto = cleanPhotos?.get(session.id)
+      const cleanEntry = cleanPhotos?.get(session.id)
+      const cleanSessionPhoto = cleanEntry?.photo
+      const detectedMap = cleanEntry?.detectedFigures
       const questions = []
       for (const question of args.questions) {
         exec.signal.throwIfAborted()
@@ -212,11 +221,29 @@ function registerTools(ctx, store, cleanPhotos) {
           photo = photos.get(index)
         }
         const region = question.region ? toNormalizedBox(question.region, { pad: true }) : undefined
-        const figures = Array.isArray(question.figures)
+        const resolvedIdBoxes = []
+        if (Array.isArray(question.figureIds) && detectedMap?.size) {
+          const seenIds = new Set()
+          for (const rawId of question.figureIds) {
+            const key = String(rawId ?? '').trim().toUpperCase()
+            if (!key || seenIds.has(key)) continue
+            const exact = detectedMap.get(key)
+            if (exact) {
+              seenIds.add(key)
+              resolvedIdBoxes.push(exact)
+            }
+          }
+        }
+        const manualBoxes = Array.isArray(question.figures)
           ? question.figures.map(box => toNormalizedBox(box, { pad: true }))
-          : undefined
+          : []
+        // Prefer pixel-exact Set-of-Mark figureIds; fall back to manual boxes only when no figureIds matched
+        const figures = resolvedIdBoxes.length
+          ? resolvedIdBoxes
+          : (manualBoxes.length ? manualBoxes : undefined)
+        const { figureIds: _ignoredIds, ...restQuestion } = question
         questions.push({
-          ...question,
+          ...restQuestion,
           ...(region ? { region } : {}),
           ...(figures ? { figures } : {}),
           photo,
@@ -236,10 +263,15 @@ function registerTools(ctx, store, cleanPhotos) {
       })
       const names = new Map(overview.folders.map(folder => [folder.id, folder.name]))
       return saved.map(question => ({
-        ...question,
+        id: question.id,
+        seq: question.seq,
+        code: question.code,
         chapter: question.chapter ?? '',
         chapterName: question.chapter ? (names.get(question.chapter) ?? '') : '未归类',
+        number: question.number,
         title: question.title || question.stem || '',
+        review: question.review ?? '',
+        duplicate: Boolean(question.duplicate),
       }))
     }, true)
 
@@ -470,9 +502,21 @@ function registerRoutes(ctx, store, directory, cleanPhotos) {
     }
     const photo = input.photo
     if (!photo || typeof photo.data !== 'string' || !['image/jpeg','image/png','image/webp','image/gif'].includes(photo.mediaType)) throw new NotebookError('请选择作业照片。')
-    const gridPhoto = input.gridPhoto && typeof input.gridPhoto.data === 'string' && ['image/jpeg','image/png','image/webp'].includes(input.gridPhoto.mediaType)
-      ? input.gridPhoto
+    const rawMarked = input.markedPhoto ?? input.gridPhoto
+    const markedPhoto = rawMarked && typeof rawMarked.data === 'string' && ['image/jpeg','image/png','image/webp'].includes(rawMarked.mediaType)
+      ? rawMarked
       : null
+    const detectedFigures = new Map()
+    if (Array.isArray(input.detectedFigures)) {
+      for (const entry of input.detectedFigures.slice(0, 20)) {
+        const fid = String(entry?.id ?? '').trim().toUpperCase()
+        const b = entry?.box
+        if (!/^F\d{1,2}$/.test(fid) || !Array.isArray(b) || b.length !== 4) continue
+        if (b.some(n => !Number.isFinite(n) || n < 0 || n > 1)) continue
+        if (b[2] <= 0 || b[3] <= 0 || b[0] + b[2] > 1.000001 || b[1] + b[3] > 1.000001) continue
+        detectedFigures.set(fid, b)
+      }
+    }
     const numbers = String(input.numbers ?? '').trim()
     if (numbers && !/^\d+(?:[、,，\s]+\d+)*$/.test(numbers)) throw new NotebookError('请用逗号分隔题号，例如 3，5。')
     const note = String(input.note ?? '').trim().slice(0, 1000)
@@ -483,8 +527,8 @@ function registerRoutes(ctx, store, directory, cleanPhotos) {
     await applySessionModel(agent, preferences)
     agent.ctx.tools.restrict({ allow: ['qbank_context', 'qbank_check_duplicates', 'qbank_save'] })
     submitted.add(sessionId)
-    // Stash clean original photo so SQLite saves the unmarked original while AI reads the ruler-gridded copy
-    if (gridPhoto && cleanPhotos) {
+    // Stash clean original photo + detected SoM figure boxes so SQLite saves the unmarked original while AI reads the marked copy
+    if (markedPhoto && cleanPhotos) {
       try {
         const ref = await ctx.attachments.saveImage({
           mediaType: photo.mediaType,
@@ -493,19 +537,22 @@ function registerRoutes(ctx, store, directory, cleanPhotos) {
         })
         const stored = await ctx.attachments.readImage(ref)
         if (cleanPhotos.size >= 24) cleanPhotos.delete(cleanPhotos.keys().next().value)
-        cleanPhotos.set(sessionId, { ...stored.ref, data: stored.data })
+        cleanPhotos.set(sessionId, { photo: { ...stored.ref, data: stored.data }, detectedFigures })
       } catch {}
     }
-    const useGrid = Boolean(gridPhoto && cleanPhotos?.has(sessionId))
+    const useMarked = Boolean(markedPhoto && cleanPhotos?.has(sessionId))
     const title = (chapter ? chapter.name : 'AI 自动归类') + ' · ' + (numbers ? '第 ' + numbers + ' 题' : '智能录题')
     await controller.rename({ sessionId, title })
     const chapterInstruction = chapter
       ? '目标章节已手动指定为「' + chapter.name + '」，调用 qbank_save 时请传入 chapter="' + chapter.id + '"。'
       : '章节归属由你自动判断：先用 qbank_context 查看现有目录（depth=2 为章节）。若题目明确属于某个现有章节，在对应题目的 chapter 字段填入该章节 id；若现有目录为空或没有对应章节，请务必将顶层和该题的 chapter 均设为 ""（空字符串，存入「未归类」），不要强行归入无关章节。'
     const redrawEnabled = input.redrawDirtyDiagrams !== undefined ? Boolean(input.redrawDirtyDiagrams) : (preferences.redrawDirtyDiagrams !== false)
-    const gridHint = useGrid
-      ? '坐标标尺说明：所附图片边缘叠加了 0–1000 蓝色辅助标尺和每 100 格淡蓝网格线（仅用于精准定位，不属于原题内容）。填写 region 和 figures 时，请直接对照标尺刻度给出 [左x1, 上y1, 右x2, 下y2]（0–1000 整数），务必完整包住图形的所有方框、箭头、回环线与顶点字母，宁松勿紧，不要包含无关题干文字。'
-      : '填写 region 和 figures 时，请使用 [左x1, 上y1, 右x2, 下y2]（0–1000 整数），完整包住图形边界，宁松勿紧。'
+    const detectedList = [...detectedFigures.keys()]
+    const gridHint = useMarked && detectedList.length
+      ? '配图候选红框说明（重要）：所附图片已由程序自动用红色方框标出像素级精准的图形区域（编号：' + detectedList.join('、') + '，红框与编号仅用于定位，不属于原题内容）。当某道题的配图对应某个红框时，请直接在该题的 figureIds 字段填入编号（例如 ["F1"]），不要再手算 figures 坐标！只有在红框遗漏图形或明显不完整时，才用图中 0–1000 蓝色刻度线手动填写 figures（[左x1, 上y1, 右x2, 下y2]，直接读刻度数字，切勿按像素换算）；纯文字题 figureIds 与 figures 均留空。'
+      : (useMarked
+        ? '坐标标尺说明：所附图片边缘叠加了 0–1000 蓝色标尺和每 100 格淡蓝网格线（仅用于定位，不属于原题内容）。填写 region 和 figures 时，请直接读取离图形最近的蓝色刻度数字给出 [左x1, 上y1, 右x2, 下y2]（0–1000 整数，切勿用像素尺寸换算），宁松勿紧。'
+        : '填写 region 和 figures 时，请使用 [左x1, 上y1, 右x2, 下y2]（0–1000 整数），完整包住图形边界，宁松勿紧。')
     const diagramInstruction = redrawEnabled
       ? '图形净化兜底：如果题目带几何图、数轴、函数图、流程图或表格，且原图存在【拍照倾斜、学生手绘辅助线、手写标注/涂鸦或重影反光】，请保留原图来源的同时，用清晰规范的矢量 SVG 代码在 diagrams 字段中重绘一版去除手写笔迹与学生辅助线的纯净原题图形（白底黑线、明确 viewBox、规范字母标注，并在 reason 说明重绘原因，review 提醒老师核对重绘图）；若原图本身干净端正，仅用 figures 框选即可。纯文字题 figures 与 diagrams 均留空。'
       : '仅当题目本身含几何图/数轴/函数图/流程图/表格时填写 figures 区域，纯文字题 figures 留空。'
@@ -521,7 +568,7 @@ function registerRoutes(ctx, store, directory, cleanPhotos) {
       '执行步骤：1）先调用 qbank_context 查看现有目录与图片；2）针对识别出的每道题，先按目标章节/章节标签/知识点缩小范围，调用 qbank_check_duplicates 判断题库中是否已有完全相同的题目；3）再调用 qbank_save 提交结构化题目（重复题会自动合并来源或由你跳过说明）。',
       '每题务必填写简明中文标题 title 和题型 type，公式用 LaTeX。最后简短汇报保存的编号、是否命中重复题以及是否进行了矢量重绘。',
     ].join('\n')
-    const promptImage = useGrid ? gridPhoto : photo
+    const promptImage = useMarked ? markedPhoto : photo
     try {
       await controller.prompt({ sessionId, mode: 'queue', requestId: randomUUID(), content: [
         { type: 'text', text: prompt }, { type: 'image', mediaType: promptImage.mediaType, data: promptImage.data },

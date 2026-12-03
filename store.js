@@ -47,6 +47,7 @@ export function normalizeStem(stem = '') {
   return String(stem)
     .replace(/（[^）]*流程图[^）]*）|\([^)]*流程图[^)]*\)/g, '')
     .replace(/\\dfrac/g, '\\frac')
+    .replace(/\\(?:q?quad|[,;:! ])/g, '')
     .replace(/\\mathrm\{([^}]*)\}/g, '$1')
     .replace(/\\text\{([^}]*)\}/g, '$1')
     .replace(/[$￥]/g, '')
