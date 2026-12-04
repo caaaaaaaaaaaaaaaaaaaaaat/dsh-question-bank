@@ -53,6 +53,10 @@ window.__ModuleLoader__.load({
       zoomIn: ['M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16z', 'M21 21l-4.35-4.35', 'M11 8v6', 'M8 11h6'],
       cpu: ['M9 3v2', 'M15 3v2', 'M9 19v2', 'M15 19v2', 'M3 9h2', 'M3 15h2', 'M19 9h2', 'M19 15h2', 'M7 5h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z', 'M9 9h6v6H9z'],
       pen: ['M12 19l7-7 3 3-7 7-3-3z', 'M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z', 'M2 2l7.586 7.586'],
+      cart: ['M6 2L3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z', 'M3 6h18', 'M16 10a4 4 0 0 1-8 0'],
+      printer: ['M6 9V2h12v7', 'M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2', 'M6 14h12v8H6z'],
+      users: ['M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2', 'M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z', 'M23 21v-2a4 4 0 0 0-3-3.87', 'M16 3.13a4 4 0 0 1 0 7.75'],
+      grip: ['M9 5h.01', 'M9 12h.01', 'M9 19h.01', 'M15 5h.01', 'M15 12h.01', 'M15 19h.01'],
     }
 
     function Icon({ name, size = 16, className = '' }) {
@@ -243,6 +247,43 @@ window.__ModuleLoader__.load({
           btn('取消', close, { className: 'nb-ghost-btn', disabled: busy })))
     }
 
+    function ActionMenu({ items, label = '更多操作', className = '' }) {
+      const [open, setOpen] = useState(false)
+      const wrapRef = useRef(null)
+      useEffect(() => {
+        if (!open) return
+        function onOut(e) {
+          if (wrapRef.current && !wrapRef.current.contains(e.target)) setOpen(false)
+        }
+        document.addEventListener('pointerdown', onOut)
+        return () => document.removeEventListener('pointerdown', onOut)
+      }, [open])
+
+      const visible = (items || []).filter(it => it && !it.hidden)
+      if (!visible.length) return null
+
+      return h('div', { className: 'nb-menu-wrap nb-action-menu-wrap ' + className, ref: wrapRef },
+        btn(h(Icon, { name: 'more', size: 15 }), e => { e.stopPropagation(); setOpen(!open) }, {
+          className: 'nb-icon-btn nb-action-menu-trigger',
+          title: label,
+          'aria-label': label,
+          'aria-expanded': open,
+        }),
+        open && h('div', { className: 'nb-menu nb-action-menu', role: 'menu' },
+          visible.map((it, idx) => it.divider
+            ? h('div', { key: 'd-' + idx, className: 'nb-menu-divider' })
+            : btn(h(Fragment, null,
+              it.icon && h(Icon, { name: it.icon, size: 14 }),
+              h('span', null, it.label)),
+            e => { e.stopPropagation(); setOpen(false); it.onClick && it.onClick() },
+            {
+              key: idx,
+              role: 'menuitem',
+              className: it.danger ? 'nb-menu-danger' : '',
+              disabled: it.disabled,
+            }))))
+    }
+
     function VisionSwitchBar({ modelsInfo, onSwitchModel, busy, title, detail }) {
       const allModels = modelsInfo?.models ?? []
       const eff = modelsInfo?.effective
@@ -313,13 +354,17 @@ window.__ModuleLoader__.load({
     }
 
     /* ---------------- Question Detail & Proofreading View ---------------- */
-    function Detail({ item, folders, modelsInfo, onSwitchModel, mutate, close, refresh, busy, openLightbox, onDeleted }) {
+    function Detail({
+      item, folders, modelsInfo, onSwitchModel, mutate, close, refresh, busy, openLightbox, onDeleted,
+      inCart, onToggleCart, enableErrorNotebook, mistakesExt, onFeedback, onOpenAiGen, onOpenQuestion,
+    }) {
       const [edit, setEdit] = useState(null)
       const [compare, setCompare] = useState(false)
       const [figureMode, setFigureMode] = useState(false)
       const [replaceIndex, setReplaceIndex] = useState(null)
       const [add, setAdd] = useState(false)
       const [redrawOpen, setRedrawOpen] = useState(false)
+      const [quickMistakeOpen, setQuickMistakeOpen] = useState(false)
       const [confirmDelete, setConfirmDelete] = useState(false)
       const [confirmDiscard, setConfirmDiscard] = useState(false)
       const source = item.sources.find(entry => entry.image)
@@ -378,18 +423,24 @@ window.__ModuleLoader__.load({
           }, { className: 'nb-ghost-btn' }),
           h('span', { className: 'nb-breadcrumb' }, pathFor(folders, item.chapter)),
           h('div', { className: 'nb-detail-top-actions' },
-            source && !edit && btn(h(Fragment, null, h(Icon, { name: 'pen', size: 13 }), diagrams.length ? '重新 AI 绘图' : 'AI 重绘配图'),
+            !edit && onToggleCart && btn(h(Fragment, null, h(Icon, { name: inCart ? 'check' : 'cart', size: 13 }), inCart ? '已在题篮' : '+ 题篮'),
+              () => onToggleCart(item.id),
+              { className: inCart ? 'nb-btn-soft nb-in-cart-btn' : 'nb-btn-soft' }),
+            !edit && enableErrorNotebook && mistakesExt && btn(h(Fragment, null, h(Icon, { name: 'users', size: 13 }), '记为错题'),
+              () => setQuickMistakeOpen(true), { className: 'nb-btn-soft' }),
+            !edit && onOpenAiGen && btn(h(Fragment, null, h(Icon, { name: 'sparkles', size: 13 }), 'AI 出变式'),
+              () => onOpenAiGen(item), { className: 'nb-ai-gen-btn' }),
+            source && !edit && btn(h(Fragment, null, h(Icon, { name: 'pen', size: 13 }), diagrams.length ? '重新绘图' : 'AI 重绘'),
               () => setRedrawOpen(true), { className: 'nb-btn-soft', title: '当原图含辅助线、手写注释或倾斜时，让 AI 用代码生成纯净矢量配图' }),
-            /* 不带图形或阅读态：用弹框形式打开原图；编辑态可并排对照框选附图 */
             source && (edit
               ? btn(h(Fragment, null, h(Icon, { name: 'image', size: 14 }), compare ? '收起对照图' : '并排对照原图'),
                 () => { setCompare(!compare); if (compare) setFigureMode(false) },
                 { className: 'nb-btn-soft', 'aria-pressed': compare })
-              : btn(h(Fragment, null, h(Icon, { name: 'image', size: 14 }), '查看来源原图'),
+              : btn(h(Fragment, null, h(Icon, { name: 'image', size: 14 }), '查看原图'),
                 () => openLightbox({ title: (item.code ? item.code + ' · ' : '') + '来源原图', image: source.image }),
                 { className: 'nb-btn-soft' })),
             !edit && btn(h(Fragment, null, h(Icon, { name: 'edit', size: 14 }), item.review ? '核对题目' : '编辑题目'),
-              () => enterEdit(Boolean(item.review && source)), { className: 'nb-primary' }))),
+              () => enterEdit(Boolean(source)), { className: 'nb-primary' }))),
 
         h('div', { className: 'nb-detail-body', 'data-compare': compare && Boolean(source) },
           compare && source && h('div', { className: 'nb-card nb-original' },
@@ -420,12 +471,16 @@ window.__ModuleLoader__.load({
               h('header', { className: 'nb-detail-head' },
                 h('div', { className: 'nb-detail-badges' },
                   item.code && h('span', { className: 'nb-code-pill' }, item.code),
+                  item.origin === 'ai_generated' && h('span', { className: 'nb-ai-gen-pill' },
+                    h(Icon, { name: 'sparkles', size: 11 }),
+                    'AI 生成题' + ({ easy: ' · 降难基础', same: ' · 同难变式', hard: ' · 拔高拓展' }[item.difficulty] || '')),
                   item.type && h('span', { className: 'nb-type-pill nb-type-accent' }, item.type),
                   h('span', { className: 'nb-ch-pill' + (!item.chapter ? ' is-uncat' : '') },
                     item.chapter ? (folders.find(f => f.id === item.chapter)?.name || '已归类') : '未归类'),
                   item.review
                     ? h('span', { className: 'nb-badge nb-badge-amber', title: item.review }, h(Icon, { name: 'alert', size: 12 }), '待核对')
-                    : h('span', { className: 'nb-badge nb-badge-ok' }, h(Icon, { name: 'check', size: 12 }), '已核对')),
+                    : h('span', { className: 'nb-badge nb-badge-ok' }, h(Icon, { name: 'check', size: 12 }), '已核对'),
+                  item.parentQuestionId && onOpenQuestion && btn('查看参考母题 →', () => onOpenQuestion(item.parentQuestionId), { className: 'nb-link-btn' })),
                 h('h2', null, item.title || '题目正文')),
 
               edit ? h('form', { onSubmit: event => { event.preventDefault(); save(false) }, className: 'nb-form' },
@@ -542,6 +597,12 @@ window.__ModuleLoader__.load({
                     { className: 'nb-btn-soft nb-btn-sm' }))),
                 btn(h(Fragment, null, h(Icon, { name: 'plus', size: 14 }), '追加来源'), () => setAdd(true), { className: 'nb-btn-soft nb-btn-sm' }))),
 
+            !edit && enableErrorNotebook && mistakesExt?.QuestionMistakesPanel && h(mistakesExt.QuestionMistakesPanel, {
+              question: item,
+              onChanged: refresh,
+              onOpenQuick: () => setQuickMistakeOpen(true),
+            }),
+
             /* 不强调的静默删除入口（触发二次确认弹窗） */
             !edit && h('div', { className: 'nb-detail-danger-foot' },
               btn(h(Fragment, null, h(Icon, { name: 'trash', size: 13 }), '删除这道题'),
@@ -554,6 +615,11 @@ window.__ModuleLoader__.load({
           item, modelsInfo, onSwitchModel, busy,
           close: () => setRedrawOpen(false),
           onDone: () => { setRedrawOpen(false); refresh() },
+        }),
+        quickMistakeOpen && mistakesExt?.QuickMistakeSheet && h(mistakesExt.QuickMistakeSheet, {
+          question: item,
+          close: () => setQuickMistakeOpen(false),
+          onSaved: msg => { if (onFeedback) onFeedback(msg); refresh() },
         }),
         confirmDiscard && h(ConfirmSheet, {
           title: '放弃未保存的修改',
@@ -668,6 +734,287 @@ window.__ModuleLoader__.load({
             btn('取消', close, { className: 'nb-ghost-btn', disabled: running }))))
     }
 
+    function useAiGenJob(onDone, addToCart) {
+      const [running, setRunning] = useState(false)
+      const [jobId, setJobId] = useState(null)
+      const [elapsed, setElapsed] = useState(0)
+      const [rows, setRows] = useState([])
+      const [err, setErr] = useState('')
+
+      useEffect(() => {
+        if (!running) { setElapsed(0); return }
+        const id = setInterval(() => setElapsed(s => s + 1), 1000)
+        return () => clearInterval(id)
+      }, [running])
+
+      useEffect(() => {
+        if (!jobId) return
+        let active = true
+        let timer
+        async function poll() {
+          try {
+            const res = await api('aiGenerateStatus', { sessionId: jobId })
+            if (!active) return
+            if (res.rows.length || res.ended) {
+              setRunning(false)
+              setJobId(null)
+              if (res.sessionError && !res.rows.length) {
+                setErr(res.sessionError)
+                return
+              }
+              setRows(res.rows)
+              if (res.rows.length && onDone) onDone(res.rows.length, addToCart)
+              else if (!res.rows.length) setErr('AI 已完成回复但未写入新题，可在左侧「题库登记 · 录题」工作区查看详情。')
+              return
+            }
+          } catch (e) {
+            if (!active) return
+            setErr(e.message)
+            setRunning(false)
+            setJobId(null)
+            return
+          }
+          timer = setTimeout(poll, 1500)
+        }
+        poll()
+        return () => { active = false; clearTimeout(timer) }
+      }, [jobId])
+
+      async function launch(payload) {
+        setErr('')
+        setRows([])
+        setRunning(true)
+        try {
+          const res = await api('aiGenerate', payload)
+          setJobId(res.sessionId)
+        } catch (error) {
+          setErr(error.message)
+          setRunning(false)
+        }
+      }
+
+      return { running, elapsed, rows, setRows, err, launch }
+    }
+
+    function AiGenResultPane({ rows, addToCart, cartBucket, close, openQuestion, openCart, onAgain }) {
+      const cartLabel = cartBucket === 'mistake' ? '错题卷篮' : '试题篮'
+      return h('div', { className: 'nb-aigen-done' },
+        h('div', { className: 'nb-banner nb-banner-ok' },
+          h('span', null, h(Icon, { name: 'sparkles', size: 15 }),
+            '已生成 ' + rows.length + ' 道 AI 题目并入库' + (addToCart ? '（已自动加入' + cartLabel + '）' : '') + '。')),
+        h('div', { className: 'nb-intake-results' },
+          rows.map(row => btn(h(Fragment, null,
+            h('span', { className: 'nb-res-main' },
+              h('strong', null, (row.code ? row.code + ' ' : '') + (row.title || row.stem || 'AI 生成题')),
+              h('span', { className: 'nb-res-sub' },
+                h('span', { className: 'nb-ai-gen-pill' }, 'AI 出题'),
+                h('span', { className: 'nb-ch-pill' }, row.chapterName || '未归类'))),
+            h('span', { className: 'nb-res-go' }, '查看', h(Icon, { name: 'chevronRight', size: 14 }))),
+          () => { close(); openQuestion(row.id) }, { key: row.id, className: 'nb-res-row' }))),
+        h('div', { className: 'nb-actions' },
+          addToCart && openCart && btn(h(Fragment, null, h(Icon, { name: 'cart', size: 14 }), '去' + cartLabel),
+            () => { close(); openCart() }, { className: 'nb-primary' }),
+          btn('再出几道', onAgain, { className: 'nb-btn-soft' }),
+          btn('完成', close, { className: 'nb-ghost-btn' })))
+    }
+
+    /* Dedicated lightweight modal for Variant Generation (auto-inherits chapter, type & tags!) */
+    function AiVariantSheet({ parentQuestion, cartBucket = 'bank', availableTags, close, onDone, openQuestion, openCart }) {
+      const [difficulty, setDifficulty] = useState('same')
+      const [count, setCount] = useState(2)
+      const [instruction, setInstruction] = useState('')
+      const [qType, setQType] = useState('')
+      const [extraTags, setExtraTags] = useState(() => (parentQuestion?.tags || []).join('、'))
+      const [answer, setAnswer] = useState(true)
+      const [analysis, setAnalysis] = useState(true)
+      const [addToCart, setAddToCart] = useState(cartBucket === 'mistake')
+      const { running, elapsed, rows, setRows, err, launch } = useAiGenJob(onDone, addToCart)
+
+      function appendTag(t) {
+        const list = extraTags.split(/[，、,]/).map(s => s.trim()).filter(Boolean)
+        if (!list.includes(t)) setExtraTags([...list, t].join('、'))
+      }
+
+      function start(e) {
+        e.preventDefault()
+        launch({
+          parentQuestionId: parentQuestion.id,
+          chapter: parentQuestion.chapter || '',
+          difficulty,
+          type: qType,
+          count,
+          tags: extraTags,
+          instruction: instruction.trim(),
+          answer,
+          analysis,
+          diagram: false,
+          addToCart,
+          cartBucket,
+        })
+      }
+
+      return h(Sheet, { title: 'AI 出变式题', close, className: 'nb-folder-sheet nb-aigen-sheet' },
+        h('div', { className: 'nb-aigen-parent-box' },
+          h('div', { className: 'nb-aigen-parent-head' },
+            h('span', { className: 'nb-code-pill' }, parentQuestion.code || '母题'),
+            parentQuestion.type && h('span', { className: 'nb-type-pill nb-type-accent' }, parentQuestion.type),
+            h('strong', null, parentQuestion.title || '参考原题')),
+          h(MathText, { value: (parentQuestion.stem || '').slice(0, 120), className: 'nb-aigen-parent-stem' })),
+
+        rows.length > 0
+          ? h(AiGenResultPane, { rows, addToCart, cartBucket, close, openQuestion, openCart, onAgain: () => setRows([]) })
+          : h('form', { className: 'nb-form', onSubmit: start },
+            h('div', { className: 'nb-label' },
+              h('span', { className: 'nb-label-text' }, '变式难度'),
+              h('div', { className: 'nb-seg-group nb-seg-full' },
+                [['easy', '降难巩固'], ['same', '同难变式'], ['hard', '拔高拓展']].map(([v, l]) =>
+                  btn(l, () => setDifficulty(v), { key: v, 'aria-pressed': difficulty === v, disabled: running })))),
+
+            h('div', { className: 'nb-label' },
+              h('span', { className: 'nb-label-text' }, '生成数量'),
+              h('div', { className: 'nb-seg-group nb-seg-full' },
+                [1, 2, 3].map(n => btn(n + ' 道', () => setCount(n), { key: n, 'aria-pressed': count === n, disabled: running })))),
+
+            fieldLabel('补充要求（可选）', h('input', {
+              maxLength: 500, disabled: running,
+              placeholder: '如：换个生活情境、数字好算一点、叠加其他考点…（可留空直接生成）',
+              value: instruction, onChange: e => setInstruction(choose(e)),
+            })),
+
+            h('div', { className: 'nb-aigen-switches nb-aigen-switches-3' },
+              h(Switch, { label: '附参考答案', checked: answer, disabled: running, onChange: setAnswer }),
+              h(Switch, { label: '附解题解析', checked: analysis, disabled: running, onChange: setAnalysis }),
+              h(Switch, { label: '自动进' + (cartBucket === 'mistake' ? '错题篮' : '试题篮'), checked: addToCart, disabled: running, onChange: setAddToCart })),
+
+            running && h('div', { className: 'nb-ai-building', role: 'status' },
+              h(Spinner, { size: 16 }),
+              h('span', null, 'AI 正在按母题生成变式并验算答案' + (elapsed > 0 ? ' · ' + elapsed + 's' : '') + '…')),
+            err && h('p', { role: 'alert', className: 'nb-form-error' }, err),
+            h('div', { className: 'nb-actions' },
+              h('button', { className: 'nb-primary nb-ai-primary', disabled: running },
+                running ? '正在生成…' : h(Fragment, null, h(Icon, { name: 'sparkles', size: 14 }), '生成 ' + count + ' 道变式题')),
+              btn('取消', close, { className: 'nb-ghost-btn', disabled: running }))))
+    }
+
+    /* Dedicated modal for Free AI Question Creation (conversational first, advanced options collapsed!) */
+    function AiCreateSheet({ folders, initialChapter, availableTags, close, onDone, openQuestion, openCart }) {
+      const chapters = useMemo(() => folders.filter(f => f.depth === 2), [folders])
+      const [instruction, setInstruction] = useState('')
+      const [qType, setQType] = useState('')
+      const [difficulty, setDifficulty] = useState('same')
+      const [count, setCount] = useState(2)
+      const [chapter, setChapter] = useState(initialChapter || '')
+      const [tagsInput, setTagsInput] = useState('')
+      const [answer, setAnswer] = useState(true)
+      const [analysis, setAnalysis] = useState(true)
+      const [diagram, setDiagram] = useState(false)
+      const [addToCart, setAddToCart] = useState(false)
+      const { running, elapsed, rows, setRows, err, launch } = useAiGenJob(onDone, addToCart)
+
+      function appendTag(t) {
+        const list = tagsInput.split(/[，、,]/).map(s => s.trim()).filter(Boolean)
+        if (!list.includes(t)) setTagsInput([...list, t].join('、'))
+      }
+
+      function start(e) {
+        e.preventDefault()
+        launch({
+          parentQuestionId: null,
+          chapter,
+          difficulty,
+          type: qType,
+          count,
+          tags: tagsInput,
+          instruction: instruction.trim(),
+          answer,
+          analysis,
+          diagram,
+          addToCart,
+          cartBucket: 'bank',
+        })
+      }
+
+      const activeChapterName = useMemo(() => {
+        if (!chapter) return ''
+        return folders.find(f => f.id === chapter)?.name || ''
+      }, [folders, chapter])
+
+      const examples = useMemo(() => {
+        const list = []
+        if (activeChapterName) {
+          list.push('围绕「' + activeChapterName + '」核心考点出几道易错巩固题')
+        }
+        if (availableTags?.length >= 2) {
+          list.push('综合「' + availableTags[0] + '」与「' + availableTags[1] + '」出几道练习题')
+        } else if (availableTags?.length === 1) {
+          list.push('针对「' + availableTags[0] + '」出几道由浅入深的巩固题')
+        }
+        const neutral = [
+          '围绕当前所教章节的核心概念，出几道适合课堂小测的基础题',
+          '结合常见审题陷阱与易错点，出几道综合提升题',
+          '模仿期中/单元测试风格，出几道贴近真实考试的练习题',
+        ]
+        for (const n of neutral) {
+          if (list.length < 3) list.push(n)
+        }
+        return list.slice(0, 3)
+      }, [activeChapterName, availableTags])
+
+      return h(Sheet, { title: 'AI 智能出题', close, className: 'nb-folder-sheet nb-aigen-sheet' },
+        rows.length > 0
+          ? h(AiGenResultPane, { rows, addToCart, cartBucket: 'bank', close, openQuestion, openCart, onAgain: () => setRows([]) })
+          : h('form', { className: 'nb-form', onSubmit: start },
+            fieldLabel('出题主题或口语要求', h('textarea', {
+              rows: 3, maxLength: 1000, disabled: running, autoFocus: true,
+              placeholder: '一句话描述想出的学科、考点或场景要求（不限学科，可直接口语输入）…',
+              value: instruction, onChange: e => setInstruction(choose(e)),
+            })),
+            !running && h('div', { className: 'nb-example-chips' },
+              examples.map((ex, i) => btn(ex.slice(0, 18) + (ex.length > 18 ? '…' : ''), () => setInstruction(ex), { key: i, className: 'nb-example-chip' }))),
+
+            h('div', { className: 'nb-label' },
+              h('span', { className: 'nb-label-text' }, '题型'),
+              h('div', { className: 'nb-err-type-chips' },
+                btn('不限', () => setQType(''), { className: 'nb-sub-pill' + (!qType ? ' is-active' : ''), disabled: running }),
+                ['选择题', '填空题', '判断题', '简答题', '计算题', '解答题'].map(t => btn(t, () => setQType(t), {
+                  key: t, className: 'nb-sub-pill' + (qType === t ? ' is-active' : ''), disabled: running,
+                })))),
+
+            h('div', { className: 'nb-fields' },
+              h('div', { className: 'nb-label' },
+                h('span', { className: 'nb-label-text' }, '难度'),
+                h('div', { className: 'nb-seg-group nb-seg-full' },
+                  [['easy', '基础'], ['same', '中等'], ['hard', '拔高']].map(([v, l]) =>
+                    btn(l, () => setDifficulty(v), { key: v, 'aria-pressed': difficulty === v, disabled: running })))),
+              h('div', { className: 'nb-label' },
+                h('span', { className: 'nb-label-text' }, '数量'),
+                h('div', { className: 'nb-seg-group' },
+                  [1, 2, 3, 5].map(n => btn(n + ' 题', () => setCount(n), { key: n, 'aria-pressed': count === n, disabled: running }))))),
+
+            fieldLabel('结合知识点（可选）', h('input', {
+              value: tagsInput, maxLength: 240, disabled: running,
+              placeholder: '多个用顿号或逗号分隔，留空则由 AI 按主题自动标注',
+              onChange: e => setTagsInput(choose(e)),
+            })),
+            availableTags?.length > 0 && !running && h('div', { className: 'nb-example-chips' },
+              h('span', { className: 'nb-muted' }, '当前题库知识点：'),
+              availableTags.slice(0, 8).map(t => btn('+ ' + t, () => appendTag(t), { key: t, className: 'nb-example-chip' }))),
+
+            h('div', { className: 'nb-aigen-switches nb-aigen-switches-3' },
+              h(Switch, { label: '附参考答案', checked: answer, disabled: running, onChange: setAnswer }),
+              h(Switch, { label: '附解题解析', checked: analysis, disabled: running, onChange: setAnalysis }),
+              h(Switch, { label: '自动进试题篮', checked: addToCart, disabled: running, onChange: setAddToCart })),
+
+            running && h('div', { className: 'nb-ai-building', role: 'status' },
+              h(Spinner, { size: 16 }),
+              h('span', null, 'AI 正在原创命题并验算答案' + (elapsed > 0 ? ' · ' + elapsed + 's' : '') + '…')),
+            err && h('p', { role: 'alert', className: 'nb-form-error' }, err),
+            h('div', { className: 'nb-actions' },
+              h('button', { className: 'nb-primary nb-ai-primary', disabled: running || (!instruction.trim() && !qType && !chapter && !tagsInput.trim()) },
+                running ? '正在生成…' : h(Fragment, null, h(Icon, { name: 'sparkles', size: 14 }), '开始生成 ' + count + ' 道题')),
+              btn('取消', close, { className: 'nb-ghost-btn', disabled: running }))))
+    }
+
     function SourceEditor({ busy, close, add }) {
       const [note, setNote] = useState('')
       const [photo, setPhoto] = useState(null)
@@ -694,7 +1041,10 @@ window.__ModuleLoader__.load({
     }
 
     /* ---------------- Smart Intake View (First Landing Page!) ---------------- */
-    function Intake({ overview, defaults, modelsInfo, onSwitchModel, initialChapter, create, browse, onSaved }) {
+    function Intake({
+      overview, defaults, modelsInfo, onSwitchModel, initialChapter, create, browse, onSaved,
+      enableErrorNotebook, initialStudentId, mistakesExt,
+    }) {
       const folders = overview.folders
       const subjects = useMemo(() => folders.filter(f => f.depth === 0), [folders])
       const allChapters = useMemo(() => folders.filter(f => f.depth === 2), [folders])
@@ -755,6 +1105,17 @@ window.__ModuleLoader__.load({
       const [partial, setPartial] = useState(false)
       const [numbers, setNumbers] = useState('')
       const [note, setNote] = useState('')
+      const [studentLink, setStudentLink] = useState(() => ({
+        enabled: Boolean(initialStudentId),
+        studentId: initialStudentId || '',
+        examLabel: '',
+        onlyWrong: true,
+      }))
+      useEffect(() => {
+        if (initialStudentId) {
+          setStudentLink(prev => ({ ...prev, enabled: true, studentId: initialStudentId }))
+        }
+      }, [initialStudentId])
       const [options, setOptions] = useState({
         figures: true,
         redrawDirtyDiagrams: Boolean(defaults.redrawDirtyDiagrams),
@@ -868,7 +1229,8 @@ window.__ModuleLoader__.load({
       }, [scanningUrl])
 
       const scopeReady = scopeMode === 'auto' || Boolean(chapterId)
-      const canSubmit = Boolean(scopeReady && file && !busy && (!partial || numbers.trim()))
+      const studentReady = !enableErrorNotebook || !studentLink.enabled || Boolean(studentLink.studentId)
+      const canSubmit = Boolean(scopeReady && studentReady && file && !busy && (!partial || numbers.trim()))
       const isWaiting = busy || jobRunning
 
       async function submit(event) {
@@ -895,6 +1257,11 @@ window.__ModuleLoader__.load({
             chapter: scopeMode === 'manual' ? chapterId : null,
             numbers: partial ? numbers : '',
             note: note.trim(),
+            ...(enableErrorNotebook && studentLink.enabled && studentLink.studentId ? {
+              studentId: studentLink.studentId,
+              examLabel: studentLink.examLabel.trim(),
+              onlyWrong: studentLink.onlyWrong !== false,
+            } : {}),
             photo: { mediaType: file.type, name: file.name, data },
           })
           setRows([])
@@ -1073,6 +1440,12 @@ window.__ModuleLoader__.load({
                       onChange: e => setNumbers(choose(e)),
                     }))),
 
+                enableErrorNotebook && mistakesExt?.IntakeStudentPanel && h(mistakesExt.IntakeStudentPanel, {
+                  value: studentLink,
+                  onChange: setStudentLink,
+                  onQuickCreateDone: onSaved,
+                }),
+
                 (status || rows.length > 0 || isWaiting)
                   ? h('div', { className: 'nb-card nb-status-card' + (statusError ? ' is-error' : '') },
                     h('div', { className: 'nb-card-head' },
@@ -1238,11 +1611,21 @@ window.__ModuleLoader__.load({
       const [view, setView] = useState(() => (target?.id ? '题库' : '录题'))
       const [overview, setOverview] = useState(null)
       const [modelsInfo, setModelsInfo] = useState(null)
+      const [extTick, setExtTick] = useState(0)
+      const emptyCart = { items: [], questionIds: [], totalCount: 0, totalScore: 0, byType: [] }
+      const [bankCart, setBankCart] = useState({ ...emptyCart, bucket: 'bank' })
+      const [mistakeCart, setMistakeCart] = useState({ ...emptyCart, bucket: 'mistake' })
+      const [cartModalBucket, setCartModalBucket] = useState(null) // null | 'bank' | 'mistake'
+      const [matrixPaperId, setMatrixPaperId] = useState(null)
+      const [aiGenCtx, setAiGenCtx] = useState(null) // null | { kind: 'create' | 'variant', parentQuestion, cartBucket }
+      const [intakeStudentId, setIntakeStudentId] = useState('')
       const [scope, setScope] = useState({ subject: null, book: null, chapter: null, uncategorized: false })
       const [collapsedBooks, setCollapsedBooks] = useState({})
       const [filter, setFilter] = useState('')
       const [filtersOpen, setFiltersOpen] = useState(false)
       const [reviewState, setReviewState] = useState('all')
+      const [originFilter, setOriginFilter] = useState('all')
+      const [sortMode, setSortMode] = useState('recent')
       const [tag, setTag] = useState('')
       const [qType, setQType] = useState('')
       const [hasAnswer, setHasAnswer] = useState('all')
@@ -1268,6 +1651,61 @@ window.__ModuleLoader__.load({
       const menuRef = useRef(null)
 
       const refresh = () => setVersion(n => n + 1)
+
+      useEffect(() => {
+        const onExt = () => setExtTick(n => n + 1)
+        window.addEventListener('dsh-qbank-ext-ready', onExt)
+        return () => window.removeEventListener('dsh-qbank-ext-ready', onExt)
+      }, [])
+
+      const extDeps = useMemo(() => ({
+        React, h, Fragment, useEffect, useMemo, useRef, useState,
+        api, base, btn, choose, fieldLabel, formatDate, imageUrl,
+        Icon, Spinner, Switch, Sheet, ConfirmSheet, ActionMenu, MathText, Figure, SvgDiagram,
+      }), [])
+
+      const papersExt = useMemo(() => {
+        const factory = window.__DSH_QBANK_EXT__?.papers
+        return typeof factory === 'function' ? factory(extDeps) : null
+      }, [extTick, extDeps])
+
+      const mistakesExt = useMemo(() => {
+        const factory = window.__DSH_QBANK_EXT__?.mistakes
+        return typeof factory === 'function' ? factory(extDeps) : null
+      }, [extTick, extDeps])
+
+      const enableErrorNotebook = overview?.preferences?.enableErrorNotebook !== false
+      const bankCartIds = useMemo(() => new Set(bankCart?.questionIds ?? []), [bankCart])
+      const mistakeCartIds = useMemo(() => new Set(mistakeCart?.questionIds ?? []), [mistakeCart])
+
+      useEffect(() => {
+        if (!enableErrorNotebook && view === '错题本') setView('题库')
+      }, [enableErrorNotebook, view])
+
+      async function toggleCart(bucket, questionId, mistakeId = null) {
+        setError('')
+        const ids = bucket === 'mistake' ? mistakeCartIds : bankCartIds
+        const setter = bucket === 'mistake' ? setMistakeCart : setBankCart
+        try {
+          const updated = ids.has(questionId)
+            ? await api('cart.remove', { bucket, questionId })
+            : await api('cart.add', { bucket, questionId, mistakeId })
+          setter(updated)
+        } catch (reason) { setError(reason.message) }
+      }
+
+      async function batchAddCart(bucket, entries, msg) {
+        setError('')
+        const setter = bucket === 'mistake' ? setMistakeCart : setBankCart
+        try {
+          const payload = Array.isArray(entries) && typeof entries[0] === 'string'
+            ? { bucket, questionIds: entries }
+            : { bucket, items: entries }
+          const updated = await api('cart.add', payload)
+          setter(updated)
+          if (msg) setFeedback(msg)
+        } catch (reason) { setError(reason.message) }
+      }
 
       useEffect(() => {
         const watcher = setInterval(refresh, 4500)
@@ -1300,6 +1738,8 @@ window.__ModuleLoader__.load({
           if (reason.name !== 'AbortError') setError(reason.message)
         })
         api('models', {}, controller.signal).then(setModelsInfo).catch(() => {})
+        api('cart.get', { bucket: 'bank' }, controller.signal).then(setBankCart).catch(() => {})
+        api('cart.get', { bucket: 'mistake' }, controller.signal).then(setMistakeCart).catch(() => {})
         return () => controller.abort()
       }, [version])
 
@@ -1327,6 +1767,9 @@ window.__ModuleLoader__.load({
           tag,
           type: qType,
           reviewState,
+          origin: originFilter,
+          sort: sortMode,
+          minMistakes: sortMode === 'mistakes' ? 1 : 0,
           hasAnswer,
           hasAnalysis,
           hasTags,
@@ -1335,7 +1778,7 @@ window.__ModuleLoader__.load({
           if (reason.name !== 'AbortError') setError(reason.message)
         }), 110)
         return () => { clearTimeout(timer); controller.abort() }
-      }, [Boolean(overview), scope, version, filter, tag, qType, reviewState, hasAnswer, hasAnalysis, hasTags, page])
+      }, [Boolean(overview), scope, version, filter, tag, qType, reviewState, originFilter, sortMode, hasAnswer, hasAnalysis, hasTags, page])
 
       useEffect(() => {
         if (!selected) return
@@ -1387,7 +1830,7 @@ window.__ModuleLoader__.load({
       }
 
       function clearAllFilters() {
-        setFilter(''); setReviewState('all'); setTag(''); setQType('')
+        setFilter(''); setReviewState('all'); setOriginFilter('all'); setSortMode('recent'); setTag(''); setQType('')
         setHasAnswer('all'); setHasAnalysis('all'); setHasTags('all'); setPage(0)
       }
 
@@ -1441,8 +1884,10 @@ window.__ModuleLoader__.load({
         if (hasAnalysis === 'no') chips.push({ key: 'ana', label: '无解析', clear: () => setHasAnalysis('all') })
         if (hasTags === 'yes') chips.push({ key: 'htag', label: '有知识点', clear: () => setHasTags('all') })
         if (hasTags === 'no') chips.push({ key: 'htag', label: '无知识点', clear: () => setHasTags('all') })
+        if (originFilter === 'ai_generated') chips.push({ key: 'orig', label: '仅 AI 生成题', clear: () => setOriginFilter('all') })
+        if (originFilter === 'intake') chips.push({ key: 'orig', label: '仅录入原题', clear: () => setOriginFilter('all') })
         return chips
-      }, [reviewState, qType, tag, hasAnswer, hasAnalysis, hasTags])
+      }, [reviewState, originFilter, qType, tag, hasAnswer, hasAnalysis, hasTags])
 
       const scopeHeading = scope.uncategorized
         ? '未归类'
@@ -1642,7 +2087,12 @@ window.__ModuleLoader__.load({
             h('h1', null, '题库登记')),
 
           h('nav', { className: 'nb-nav-pills', 'aria-label': '题库登记导航' },
-            [['录题', '智能录题'], ['题库', '题库'], ['设置', '设置']].map(([id, text]) =>
+            [
+              ['录题', '智能录题'],
+              ['题库', '题库'],
+              ...(enableErrorNotebook ? [['错题本', '错题本']] : []),
+              ['设置', '设置'],
+            ].map(([id, text]) =>
               btn(text, () => { setView(id); if (id !== '题库') setSelected(null) },
                 { key: id, className: 'nb-nav-pill', 'aria-current': view === id ? 'page' : undefined }))),
 
@@ -1667,7 +2117,7 @@ window.__ModuleLoader__.load({
                 if (file.size > 62 * 1024 * 1024) { setError('首版可恢复 62 MB 以内的备份。'); return }
                 try {
                   const snapshot = JSON.parse(await file.text())
-                  if (!['dsh-question-bank', 'dsh-error-notebook'].includes(snapshot.format) || snapshot.version !== 1 || !Array.isArray(snapshot.questions)) throw new Error()
+                  if (!['dsh-question-bank', 'dsh-error-notebook'].includes(snapshot.format) || ![1, 2].includes(snapshot.version) || !Array.isArray(snapshot.questions)) throw new Error()
                   setRestore({ name: file.name, snapshot })
                 } catch { setError('请选择由题库登记导出的有效备份。') }
               },
@@ -1757,6 +2207,19 @@ window.__ModuleLoader__.load({
 
                 h('div', { className: 'nb-card nb-settings-card' },
                   h('div', { className: 'nb-card-head' },
+                    h('div', { className: 'nb-card-title' }, h(Icon, { name: 'users', size: 15 }), h('h3', null, '功能扩展'))),
+                  h('div', { className: 'nb-setting-row' },
+                    h('div', { className: 'nb-setting-info' },
+                      h('strong', null, '启用「学生错题本」扩展模块'),
+                      h('span', null, '开启后显示「错题本」导航、录题双轨学生关联、题库高频错题角标与按试卷批量点名登记；关闭仅隐藏入口，不删除已有错题数据')),
+                    h(Switch, {
+                      checked: overview.preferences.enableErrorNotebook !== false,
+                      disabled: busy,
+                      onChange: val => mutate('preferences', { enableErrorNotebook: val }, val ? '已启用学生错题本扩展。' : '已隐藏学生错题本扩展（保留原有数据）。'),
+                    }))),
+
+                h('div', { className: 'nb-card nb-settings-card' },
+                  h('div', { className: 'nb-card-head' },
                     h('div', { className: 'nb-card-title' }, h(Icon, { name: 'shield', size: 15 }), h('h3', null, '本机数据与备份'))),
                   h('div', { className: 'nb-setting-block' },
                     h('p', { className: 'nb-muted' }, '题库与来源照片保存在本机 DSH 数据目录的 SQLite 中，支持完整导出与跨设备恢复（单文件 62 MB 以内）。所有题库登记工具均对其他对话开放，可随时在任意会话中让 AI 协助建目录、查重或整理试题。'),
@@ -1772,12 +2235,28 @@ window.__ModuleLoader__.load({
                 modelsInfo,
                 onSwitchModel: switchPluginModel,
                 initialChapter: scope.chapter || overview.preferences.chapter,
+                initialStudentId: intakeStudentId,
+                enableErrorNotebook,
+                mistakesExt,
                 create: () => setForm({ path: true }),
                 browse: id => { setSelected(id); setView('题库') },
                 onSaved: refresh,
               })
 
-              /* Question Bank View */
+              : view === '错题本' && enableErrorNotebook && mistakesExt?.ErrorNotebookView
+                ? h(mistakesExt.ErrorNotebookView, {
+                  cartIds: mistakeCartIds,
+                  onToggleCart: (qId, mId) => toggleCart('mistake', qId, mId),
+                  onBatchAddCart: (entries, msg) => batchAddCart('mistake', entries, msg),
+                  openQuestion: id => { setSelected(id); setView('题库') },
+                  openLightbox: setLightbox,
+                  goIntakeForStudent: sid => { setIntakeStudentId(sid); setView('录题') },
+                  onOpenAiGen: q => setAiGenCtx({ kind: 'variant', parentQuestion: q, cartBucket: 'mistake' }),
+                  onFeedback: setFeedback,
+                  version,
+                })
+
+                /* Question Bank View */
               : h('div', { className: 'nb-bank-shell', 'data-detail': Boolean(selected) },
                 h('aside', { className: 'nb-sidebar', 'aria-label': '教学目录' },
                   h('div', { className: 'nb-sidebar-wide' }, renderDirectory()),
@@ -1788,6 +2267,13 @@ window.__ModuleLoader__.load({
                     ? item?.id === selected
                       ? h(Detail, {
                         key: selected, item, folders, modelsInfo, onSwitchModel: switchPluginModel, busy, mutate,
+                        inCart: bankCartIds.has(item.id),
+                        onToggleCart: qId => toggleCart('bank', qId),
+                        enableErrorNotebook,
+                        mistakesExt,
+                        onOpenAiGen: q => setAiGenCtx({ kind: 'variant', parentQuestion: q, cartBucket: 'bank' }),
+                        onOpenQuestion: id => { setSelected(id); setDetailVersion(n => n + 1) },
+                        onFeedback: setFeedback,
                         openLightbox: setLightbox,
                         onDeleted: () => { setSelected(null); refresh() },
                         close: () => setSelected(null), refresh: () => setDetailVersion(n => n + 1),
@@ -1802,6 +2288,9 @@ window.__ModuleLoader__.load({
                         h('div', { className: 'nb-bank-header-actions' },
                           btn(h(Fragment, null, h(Icon, { name: 'copy', size: 13 }), '重复题检测'),
                             () => setDupOpen(true), { className: 'nb-btn-soft nb-btn-sm nb-pill-btn' }),
+                          btn(h(Fragment, null, h(Icon, { name: 'sparkles', size: 13 }), 'AI 出题'),
+                            () => setAiGenCtx({ kind: 'create', parentQuestion: null, cartBucket: 'bank' }),
+                            { className: 'nb-ai-gen-btn nb-btn-sm nb-pill-btn' }),
                           btn(h(Fragment, null, h(Icon, { name: 'plus', size: 14 }), '新增试题'),
                             () => setView('录题'), { className: 'nb-primary nb-btn-sm nb-pill-btn' }))),
 
@@ -1868,6 +2357,12 @@ window.__ModuleLoader__.load({
                                   btn(l, () => { setHasAnalysis(v); setPage(0) }, { key: v, 'aria-pressed': hasAnalysis === v })))),
 
                             h('div', { className: 'nb-filter-item' },
+                              h('span', { className: 'nb-filter-label' }, '题目来源'),
+                              h('div', { className: 'nb-seg-group' },
+                                [['all', '全部'], ['intake', '录入原题'], ['ai_generated', 'AI 生成']].map(([v, l]) =>
+                                  btn(l, () => { setOriginFilter(v); setPage(0) }, { key: v, 'aria-pressed': originFilter === v })))),
+
+                            h('div', { className: 'nb-filter-item' },
                               h('span', { className: 'nb-filter-label' }, '标签状态'),
                               h('div', { className: 'nb-seg-group' },
                                 [['all', '全部'], ['yes', '有知识点'], ['no', '无知识点']].map(([v, l]) =>
@@ -1876,9 +2371,19 @@ window.__ModuleLoader__.load({
                       h('div', { className: 'nb-list-toolbar' },
                         h('div', { className: 'nb-toolbar-left' },
                           h('div', { className: 'nb-quick-tabs' },
-                            btn('全部', () => { setReviewState('all'); setPage(0) }, { 'aria-pressed': reviewState === 'all' }),
+                            btn('全部', () => { setReviewState('all'); setOriginFilter('all'); setSortMode('recent'); setPage(0) },
+                              { 'aria-pressed': reviewState === 'all' && originFilter === 'all' && sortMode === 'recent' }),
                             btn(h(Fragment, null, '待核对', scopePending > 0 && h('span', { className: 'nb-tab-count' }, scopePending)),
-                              () => { setReviewState('pending'); setPage(0) }, { 'aria-pressed': reviewState === 'pending' }))),
+                              () => { setReviewState('pending'); setOriginFilter('all'); setSortMode('recent'); setPage(0) },
+                              { 'aria-pressed': reviewState === 'pending' && sortMode === 'recent' }),
+                            btn(h(Fragment, null, h(Icon, { name: 'sparkles', size: 12 }), 'AI 生成'),
+                              () => { setReviewState('all'); setOriginFilter('ai_generated'); setSortMode('recent'); setPage(0) },
+                              { 'aria-pressed': originFilter === 'ai_generated' }),
+                            enableErrorNotebook && btn('高频错题', () => { setReviewState('all'); setOriginFilter('all'); setSortMode('mistakes'); setPage(0) },
+                              { 'aria-pressed': sortMode === 'mistakes' })),
+                          listing?.questions?.length > 0 && btn(h(Fragment, null, h(Icon, { name: 'cart', size: 12 }), '本页进题篮'),
+                            () => batchAddCart('bank', listing.questions.slice(0, 40).map(q => q.id), '已将当前页题目加入试题篮。'),
+                            { className: 'nb-btn-soft nb-btn-sm' })),
                         h('div', { className: 'nb-view-switcher', role: 'group', 'aria-label': '视图模式' },
                           btn(h(Fragment, null, h(Icon, { name: 'grid', size: 13 }), '卡片模式'),
                             () => setViewMode('card'), { 'aria-pressed': viewMode === 'card' }),
@@ -1893,7 +2398,7 @@ window.__ModuleLoader__.load({
                               const chName = question.chapter ? (folders.find(f => f.id === question.chapter)?.name || '') : '未归类'
                               return h('li', { key: question.id },
                                 h('article', {
-                                  className: 'nb-card nb-q-card',
+                                  className: 'nb-card nb-q-card' + (question.origin === 'ai_generated' ? ' is-ai-gen' : ''),
                                   tabIndex: 0,
                                   role: 'button',
                                   'aria-label': (question.code ? question.code + ' ' : '') + (question.title || question.stem.slice(0, 40)),
@@ -1903,14 +2408,23 @@ window.__ModuleLoader__.load({
                                 h('div', { className: 'nb-q-card-head' },
                                   h('div', { className: 'nb-q-card-badges' },
                                     question.code && h('span', { className: 'nb-code-pill' }, question.code),
+                                    question.origin === 'ai_generated' && h('span', { className: 'nb-ai-gen-pill' },
+                                      h(Icon, { name: 'sparkles', size: 11 }),
+                                      'AI 出题' + ({ easy: ' · 基础', same: ' · 变式', hard: ' · 拔高' }[question.difficulty] || '')),
                                     question.type && h('span', { className: 'nb-type-pill nb-type-accent' }, question.type),
                                     (!scope.chapter || !question.chapter) && h('span', {
                                       className: 'nb-ch-pill' + (!question.chapter ? ' is-uncat' : ''),
                                     }, chName),
                                     question.review && h('span', { className: 'nb-badge nb-badge-amber', title: question.review },
-                                      h(Icon, { name: 'alert', size: 11 }), '待核对')),
-                                  h('span', { className: 'nb-q-card-go' },
-                                    question.review ? '去核对' : '查看详情', h(Icon, { name: 'chevronRight', size: 14 }))),
+                                      h(Icon, { name: 'alert', size: 11 }), '待核对'),
+                                    enableErrorNotebook && question.mistakeCount > 0 && h('span', { className: 'nb-badge nb-badge-amber', title: '已有 ' + question.mistakeCount + ' 位学生做错本题' },
+                                      '错 ' + question.mistakeCount + ' 人')),
+                                  h('div', { className: 'nb-card-head-acts' },
+                                    btn(h(Fragment, null, h(Icon, { name: bankCartIds.has(question.id) ? 'check' : 'cart', size: 12 }), bankCartIds.has(question.id) ? '已在题篮' : '+ 题篮'),
+                                      e => { e.stopPropagation(); toggleCart('bank', question.id) },
+                                      { className: 'nb-cart-pill-btn' + (bankCartIds.has(question.id) ? ' is-in' : '') }),
+                                    h('span', { className: 'nb-q-card-go' },
+                                      question.review ? '去核对' : '查看详情', h(Icon, { name: 'chevronRight', size: 14 })))),
                                 h('div', { className: 'nb-q-card-body' },
                                   question.title && h('h3', { className: 'nb-q-card-title' }, question.title),
                                   h(MathText, { value: question.stem, className: 'nb-q-card-stem' }),
@@ -1929,7 +2443,7 @@ window.__ModuleLoader__.load({
                                 const chName = question.chapter ? (folders.find(f => f.id === question.chapter)?.name || '') : '未归类'
                                 return h('li', { key: question.id },
                                   h('div', {
-                                    className: 'nb-q-row',
+                                    className: 'nb-q-row' + (question.origin === 'ai_generated' ? ' is-ai-gen' : ''),
                                     tabIndex: 0,
                                     role: 'button',
                                     onClick: () => setSelected(question.id),
@@ -1937,6 +2451,7 @@ window.__ModuleLoader__.load({
                                   },
                                   h('div', { className: 'nb-q-row-top' },
                                     question.code && h('span', { className: 'nb-code-pill' }, question.code),
+                                    question.origin === 'ai_generated' && h('span', { className: 'nb-ai-gen-pill' }, h(Icon, { name: 'sparkles', size: 10 }), 'AI'),
                                     h('span', { className: 'nb-list-main' },
                                       h('strong', null, question.title || h(MathText, { value: question.stem.replace(/\s*\r?\n\s*/g, '  '), className: 'nb-list-math-inline' })),
                                       question.title && h(MathText, { value: question.stem.replace(/\s*\r?\n\s*/g, '  '), className: 'nb-list-sub nb-list-math-inline' })),
@@ -1944,7 +2459,15 @@ window.__ModuleLoader__.load({
                                       question.type && h('span', { className: 'nb-type-pill nb-type-accent' }, question.type),
                                       !scope.chapter && h('span', { className: 'nb-ch-pill' + (!question.chapter ? ' is-uncat' : '') }, chName),
                                       question.tags.slice(0, 2).map(t => h('span', { key: t, className: 'nb-tag-chip' }, t))),
+                                    enableErrorNotebook && question.mistakeCount > 0 && h('span', { className: 'nb-badge nb-badge-amber' }, '错 ' + question.mistakeCount + ' 人'),
                                     question.review && h('span', { className: 'nb-badge nb-badge-amber', title: question.review }, '待核对'),
+                                    btn(h(Icon, { name: bankCartIds.has(question.id) ? 'check' : 'cart', size: 13 }),
+                                      e => { e.stopPropagation(); toggleCart('bank', question.id) },
+                                      {
+                                        className: 'nb-icon-btn-xs nb-list-cart-btn' + (bankCartIds.has(question.id) ? ' is-in' : ''),
+                                        title: bankCartIds.has(question.id) ? '移出试题篮' : '加入试题篮',
+                                        'aria-label': bankCartIds.has(question.id) ? '移出试题篮' : '加入试题篮',
+                                      }),
                                     h(Icon, { name: 'chevronRight', size: 15, className: 'nb-row-arrow' })),
                                   renderQuestionFiguresRow(question, true)))
                               })))
@@ -1963,6 +2486,58 @@ window.__ModuleLoader__.load({
                         btn('上一页', () => setPage(c => c - 1), { className: 'nb-btn-soft nb-btn-sm', disabled: page === 0 }),
                         h('span', null, '第 ' + (page + 1) + ' 页'),
                         btn('下一页', () => setPage(c => c + 1), { className: 'nb-btn-soft nb-btn-sm', disabled: listing?.questions.length <= 40 }))))),
+
+        /* Floating Paper Cart Button (Separated by Feature: Bank vs Mistake) */
+        (view === '题库' || view === '错题本') && papersExt?.FloatingCartButton && h(papersExt.FloatingCartButton, {
+          bucket: view === '错题本' ? 'mistake' : 'bank',
+          count: view === '错题本' ? (mistakeCart?.totalCount ?? 0) : (bankCart?.totalCount ?? 0),
+          onClick: () => setCartModalBucket(view === '错题本' ? 'mistake' : 'bank'),
+        }),
+
+        /* Paper Cart & Builder Modal */
+        cartModalBucket && papersExt?.PaperBuilderSheet && h(papersExt.PaperBuilderSheet, {
+          bucket: cartModalBucket,
+          cart: cartModalBucket === 'mistake' ? mistakeCart : bankCart,
+          onCartChanged: cartModalBucket === 'mistake' ? setMistakeCart : setBankCart,
+          close: () => setCartModalBucket(null),
+          openQuestion: id => { setSelected(id); setView('题库') },
+          enableErrorNotebook,
+          onOpenMatrix: pid => { setCartModalBucket(null); setMatrixPaperId(pid) },
+          onFeedback: setFeedback,
+        }),
+
+        /* Paper Roll-Call Mistake Matrix Modal */
+        matrixPaperId && enableErrorNotebook && mistakesExt?.PaperMatrixSheet && h(mistakesExt.PaperMatrixSheet, {
+          paperId: matrixPaperId,
+          close: () => setMatrixPaperId(null),
+          onSaved: msg => { setFeedback(msg); refresh() },
+        }),
+
+        /* Dedicated AI Variant Sheet vs Free AI Create Sheet */
+        aiGenCtx?.kind === 'variant' && aiGenCtx.parentQuestion && h(AiVariantSheet, {
+          parentQuestion: aiGenCtx.parentQuestion,
+          cartBucket: aiGenCtx.cartBucket || 'bank',
+          availableTags: listing?.tags ?? [],
+          close: () => setAiGenCtx(null),
+          openQuestion: id => { setSelected(id); setView('题库'); setDetailVersion(n => n + 1) },
+          openCart: () => setCartModalBucket(aiGenCtx.cartBucket || 'bank'),
+          onDone: (cnt, addedToCart) => {
+            setFeedback('AI 已生成 ' + cnt + ' 道变式题' + (addedToCart ? '并加入' + (aiGenCtx.cartBucket === 'mistake' ? '错题卷篮' : '试题篮') : '') + '。')
+            refresh()
+          },
+        }),
+        aiGenCtx?.kind === 'create' && h(AiCreateSheet, {
+          folders,
+          initialChapter: scope.chapter || overview?.preferences?.chapter || '',
+          availableTags: listing?.tags ?? [],
+          close: () => setAiGenCtx(null),
+          openQuestion: id => { setSelected(id); setView('题库'); setDetailVersion(n => n + 1) },
+          openCart: () => setCartModalBucket('bank'),
+          onDone: (cnt, addedToCart) => {
+            setFeedback('AI 已原创生成 ' + cnt + ' 道新题' + (addedToCart ? '并加入试题篮' : '') + '。')
+            refresh()
+          },
+        }),
 
         /* Lightbox Modal */
         lightbox && h(LightboxDialog, { lightbox, close: () => setLightbox(null) }),
@@ -2227,7 +2802,14 @@ window.__ModuleLoader__.load({
         math.addEventListener('error', resolve, { once: true })
       })
       document.head.append(math)
-      ctx.on('dispose', () => { css.remove(); math.remove() })
+      const extScripts = ['/ext-papers.js', '/ext-mistakes.js'].map(path => {
+        const s = document.createElement('script')
+        s.src = base + path
+        s.addEventListener('load', () => window.dispatchEvent(new Event('dsh-qbank-ext-ready')), { once: true })
+        document.head.append(s)
+        return s
+      })
+      ctx.on('dispose', () => { css.remove(); math.remove(); extScripts.forEach(s => s.remove()) })
       const slots = ctx.slots
       const slot = (name, config, view) => slots.inject(name, () => slots.register({ name, ...config }, view))
       ctx.effect(() => ctx.sidebarRightTabs.register({ id: key, kind: key, title: kind.title, guide: [{ ...kind, id: key }] }), '题库登记侧栏类型')

@@ -1,11 +1,15 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import {
+  NotebookError, diceSimilarity, digest, formatCode, normalizeStem, photoTypes, rectangle, sanitizeSvg, text,
+} from './store/shared.js'
+import { createPaperStore } from './store/papers.js'
+import { STANDARD_ERROR_TYPES, createMistakeStore } from './store/mistakes.js'
 
-export class NotebookError extends Error {}
+export { NotebookError, STANDARD_ERROR_TYPES, formatCode, normalizeStem, sanitizeSvg }
 
-const photoTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
 const defaults = {
   chapter: null,
   autoChapter: true,
@@ -13,84 +17,9 @@ const defaults = {
   answer: false,
   analysis: false,
   redrawDirtyDiagrams: false,
+  enableErrorNotebook: true,
   modelProvider: '',
   modelId: '',
-}
-const digest = data => createHash('sha256').update(data).digest('hex')
-
-export function sanitizeSvg(raw) {
-  if (typeof raw !== 'string') throw new NotebookError('矢量图须为 SVG 代码。')
-  const trimmed = raw.trim()
-  if (trimmed.length < 20 || trimmed.length > 65536) throw new NotebookError('矢量图 SVG 长度无效（需在 20–65536 字符内）。')
-  const match = trimmed.match(/<svg[\s\S]*<\/svg>/i)
-  if (!match) throw new NotebookError('矢量图必须包含完整的 <svg>…</svg> 标签。')
-  let svg = match[0]
-    .replace(/<script[\s\S]*?<\/script>/gi, '')
-    .replace(/<foreignObject[\s\S]*?<\/foreignObject>/gi, '')
-    .replace(/<iframe[\s\S]*?<\/iframe>/gi, '')
-    .replace(/<object[\s\S]*?<\/object>/gi, '')
-    .replace(/<embed[^>]*>/gi, '')
-    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    .replace(/\s(?:xlink:)?href\s*=\s*(?:"\s*(?:javascript:|https?:|data:(?!image\/png|image\/jpeg))[^"]*"|'\s*(?:javascript:|https?:|data:(?!image\/png|image\/jpeg))[^']*')/gi, '')
-  if (!/xmlns\s*=/i.test(svg)) {
-    svg = svg.replace(/^<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"')
-  }
-  return svg
-}
-
-export function formatCode(seq) {
-  const n = Number.isInteger(seq) && seq > 0 ? seq : 0
-  return n ? '#' + String(n).padStart(3, '0') : ''
-}
-
-export function normalizeStem(stem = '') {
-  return String(stem)
-    .replace(/（[^）]*流程图[^）]*）|\([^)]*流程图[^)]*\)/g, '')
-    .replace(/\\dfrac/g, '\\frac')
-    .replace(/\\(?:q?quad|[,;:! ])/g, '')
-    .replace(/\\mathrm\{([^}]*)\}/g, '$1')
-    .replace(/\\text\{([^}]*)\}/g, '$1')
-    .replace(/[$￥]/g, '')
-    .replace(/[\s\u3000]+/g, '')
-    .replace(/[，,。\.；;：:？?！!（）()【】\[\]“”"'‘’`·—\-_]/g, '')
-    .toLowerCase()
-}
-
-function diceSimilarity(a, b) {
-  if (!a || !b) return 0
-  if (a === b) return 1
-  if (a.length < 2 || b.length < 2) return 0
-  const bigrams = new Map()
-  for (let i = 0; i < a.length - 1; i++) {
-    const g = a.slice(i, i + 2)
-    bigrams.set(g, (bigrams.get(g) || 0) + 1)
-  }
-  let overlap = 0
-  for (let i = 0; i < b.length - 1; i++) {
-    const g = b.slice(i, i + 2)
-    const count = bigrams.get(g) || 0
-    if (count > 0) {
-      overlap++
-      bigrams.set(g, count - 1)
-    }
-  }
-  return (2 * overlap) / (a.length - 1 + b.length - 1)
-}
-
-function text(value, limit, label, required = false) {
-  if (value === undefined && !required) return ''
-  if (typeof value !== 'string' || value.length > limit || (required && !value.trim())) {
-    throw new NotebookError(`${label}须为${required ? '非空' : ''}文字，最多 ${limit} 字。`)
-  }
-  return value.trim()
-}
-
-function rectangle(value) {
-  if (!Array.isArray(value) || value.length !== 4 || value.some(n => !Number.isFinite(n) || n < 0 || n > 1)
-    || value[2] <= 0 || value[3] <= 0 || value[0] + value[2] > 1.000001 || value[1] + value[3] > 1.000001) {
-    throw new NotebookError('图片区域超出原图，须使用 [左, 上, 宽, 高] 的 0–1 比例。')
-  }
-  return value
 }
 
 function content(input, previous, hasPhoto) {
@@ -116,6 +45,11 @@ function content(input, previous, hasPhoto) {
   })
   const answer = text(input.answer ?? previous?.answer, 16000, '答案')
   const analysis = text(input.analysis ?? previous?.analysis, 16000, '解析')
+  const rawOrigin = input.origin ?? previous?.origin ?? 'intake'
+  const origin = rawOrigin === 'ai_generated' ? 'ai_generated' : 'intake'
+  const rawDiff = input.difficulty ?? previous?.difficulty ?? ''
+  const difficulty = ['easy', 'same', 'hard'].includes(rawDiff) ? rawDiff : ''
+  const parentQuestionId = text(input.parentQuestionId ?? previous?.parentQuestionId ?? '', 80, '母题编号') || null
   return {
     title: text(input.title ?? previous?.title, 180, '标题'),
     stem: text(input.stem ?? previous?.stem, 28000, '题干', true),
@@ -127,8 +61,94 @@ function content(input, previous, hasPhoto) {
     review: text(input.review ?? previous?.review, 1000, '待核对事项'),
     figures: figures.map(rectangle),
     diagrams: cleanDiagrams,
+    origin,
+    difficulty,
+    parentQuestionId,
   }
 }
+
+const v5ExtensionSchema = `
+  CREATE TABLE IF NOT EXISTS cart_items (
+    bucket TEXT NOT NULL DEFAULT 'bank' CHECK(bucket IN ('bank', 'mistake')),
+    question_id TEXT NOT NULL REFERENCES questions(id) ON DELETE CASCADE,
+    section_name TEXT NOT NULL DEFAULT '',
+    score REAL NOT NULL DEFAULT 0,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    mistake_id TEXT DEFAULT NULL,
+    added_at TEXT NOT NULL,
+    PRIMARY KEY (bucket, question_id)
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS papers (
+    id TEXT PRIMARY KEY,
+    bucket TEXT NOT NULL DEFAULT 'bank' CHECK(bucket IN ('bank', 'mistake')),
+    title TEXT NOT NULL CHECK(length(title) BETWEEN 1 AND 180),
+    subtitle TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL DEFAULT 'blank',
+    student_id TEXT DEFAULT NULL,
+    config TEXT NOT NULL CHECK(json_valid(config)),
+    created TEXT NOT NULL,
+    updated TEXT NOT NULL
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS paper_items (
+    id TEXT PRIMARY KEY,
+    paper_id TEXT NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+    question_id TEXT NOT NULL REFERENCES questions(id) ON DELETE CASCADE,
+    section_name TEXT NOT NULL DEFAULT '',
+    score REAL NOT NULL DEFAULT 0,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    mistake_id TEXT DEFAULT NULL
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS paper_items_paper ON paper_items(paper_id, sort_order);
+
+  CREATE TABLE IF NOT EXISTS classes (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE CHECK(length(name) BETWEEN 1 AND 80),
+    grade TEXT NOT NULL DEFAULT '',
+    archived INTEGER NOT NULL DEFAULT 0,
+    created TEXT NOT NULL
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS students (
+    id TEXT PRIMARY KEY,
+    class_id TEXT REFERENCES classes(id) ON DELETE SET NULL,
+    name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 60),
+    code TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    ai_report TEXT NOT NULL DEFAULT '',
+    ai_report_at TEXT NOT NULL DEFAULT '',
+    archived INTEGER NOT NULL DEFAULT 0,
+    created TEXT NOT NULL
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS students_class ON students(class_id);
+  CREATE TABLE IF NOT EXISTS mistake_records (
+    id TEXT PRIMARY KEY,
+    student_id TEXT NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+    question_id TEXT NOT NULL REFERENCES questions(id) ON DELETE CASCADE,
+    paper_id TEXT DEFAULT NULL REFERENCES papers(id) ON DELETE SET NULL,
+    exam_label TEXT NOT NULL DEFAULT '',
+    error_type TEXT NOT NULL DEFAULT '',
+    diagnosis TEXT NOT NULL DEFAULT '',
+    student_work_image TEXT REFERENCES images(id) ON DELETE SET NULL,
+    student_work_region TEXT NOT NULL DEFAULT 'null' CHECK(json_valid(student_work_region)),
+    mastery TEXT NOT NULL DEFAULT 'new' CHECK(mastery IN ('new', 'reviewing', 'mastered')),
+    wrong_count INTEGER NOT NULL DEFAULT 1,
+    review_stage INTEGER NOT NULL DEFAULT 0,
+    next_review_at TEXT DEFAULT NULL,
+    occurred_at TEXT NOT NULL,
+    updated TEXT NOT NULL,
+    UNIQUE(student_id, question_id)
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS mistakes_student ON mistake_records(student_id, mastery, next_review_at);
+  CREATE INDEX IF NOT EXISTS mistakes_question ON mistake_records(question_id);
+  CREATE TABLE IF NOT EXISTS mistake_reviews (
+    id TEXT PRIMARY KEY,
+    mistake_id TEXT NOT NULL REFERENCES mistake_records(id) ON DELETE CASCADE,
+    outcome TEXT NOT NULL CHECK(outcome IN ('wrong', 'pass')),
+    note TEXT NOT NULL DEFAULT '',
+    image TEXT REFERENCES images(id) ON DELETE SET NULL,
+    created TEXT NOT NULL
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS mistake_reviews_mid ON mistake_reviews(mistake_id, created);
+`
 
 const schema = `
   CREATE TABLE IF NOT EXISTS folders (
@@ -158,20 +178,39 @@ const schema = `
   ) STRICT;
   CREATE INDEX IF NOT EXISTS sources_question ON sources(question);
   CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK(id = 1), value TEXT NOT NULL CHECK(json_valid(value))) STRICT;
-  PRAGMA user_version = 3;
+  ${v5ExtensionSchema}
+  PRAGMA user_version = 6;
 `
 
 export function openNotebook(file) {
   if (file !== ':memory:') mkdirSync(dirname(file), { recursive: true })
   const db = new DatabaseSync(file)
+  let txDepth = 0
   function transaction(fn, mode = 'IMMEDIATE') {
+    if (txDepth > 0) {
+      const sp = 'sp_' + (++txDepth)
+      db.exec(`SAVEPOINT ${sp}`)
+      try {
+        const result = fn()
+        db.exec(`RELEASE SAVEPOINT ${sp}`)
+        txDepth--
+        return result
+      } catch (error) {
+        db.exec(`ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp}`)
+        txDepth--
+        throw error
+      }
+    }
+    txDepth = 1
     db.exec(`BEGIN ${mode}`)
     try {
       const result = fn()
       db.exec('COMMIT')
+      txDepth = 0
       return result
     } catch (error) {
       db.exec('ROLLBACK')
+      txDepth = 0
       throw error
     }
   }
@@ -212,10 +251,10 @@ export function openNotebook(file) {
   try {
     db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;')
     const version = db.prepare('PRAGMA user_version').get().user_version
-    if (version > 3) throw new NotebookError('此题库来自更高版本。')
+    if (version > 6) throw new NotebookError('此题库来自更高版本。')
     if (version === 0) {
       transaction(() => db.exec(schema))
-    } else if (version < 3) {
+    } else if (version < 6) {
       db.exec('PRAGMA foreign_keys = OFF;')
       try {
         transaction(() => {
@@ -237,18 +276,52 @@ export function openNotebook(file) {
             `)
           } else if (version === 2) {
             const cols = new Set(all('PRAGMA table_info(questions)').map(c => c.name))
-            if (!cols.has('seq')) db.exec("ALTER TABLE questions ADD COLUMN seq INTEGER NOT NULL DEFAULT 0;")
+            if (!cols.has('seq')) db.exec('ALTER TABLE questions ADD COLUMN seq INTEGER NOT NULL DEFAULT 0;')
             if (!cols.has('chapter_label')) db.exec("ALTER TABLE questions ADD COLUMN chapter_label TEXT NOT NULL DEFAULT '未归类';")
             if (!cols.has('tags_text')) db.exec("ALTER TABLE questions ADD COLUMN tags_text TEXT NOT NULL DEFAULT '';")
             if (!cols.has('stem_norm')) db.exec("ALTER TABLE questions ADD COLUMN stem_norm TEXT NOT NULL DEFAULT '';")
           }
-          db.exec(`
-            CREATE INDEX IF NOT EXISTS questions_chapter ON questions(chapter);
-            CREATE INDEX IF NOT EXISTS questions_chapter_seq ON questions(chapter, seq);
-            CREATE INDEX IF NOT EXISTS questions_stem_norm ON questions(stem_norm);
-          `)
-          backfillMetadata()
-          db.exec('PRAGMA user_version = 3;')
+          if (version < 3) {
+            db.exec(`
+              CREATE INDEX IF NOT EXISTS questions_chapter ON questions(chapter);
+              CREATE INDEX IF NOT EXISTS questions_chapter_seq ON questions(chapter, seq);
+              CREATE INDEX IF NOT EXISTS questions_stem_norm ON questions(stem_norm);
+            `)
+            backfillMetadata()
+          }
+          if (version === 4) {
+            // Upgrade v4 cart_items & papers to include bucket ('bank' | 'mistake')
+            const cartCols = new Set(all('PRAGMA table_info(cart_items)').map(c => c.name))
+            if (!cartCols.has('bucket')) {
+              db.exec(`
+                CREATE TABLE cart_items_v5 (
+                  bucket TEXT NOT NULL DEFAULT 'bank' CHECK(bucket IN ('bank', 'mistake')),
+                  question_id TEXT NOT NULL REFERENCES questions(id) ON DELETE CASCADE,
+                  section_name TEXT NOT NULL DEFAULT '',
+                  score REAL NOT NULL DEFAULT 0,
+                  sort_order INTEGER NOT NULL DEFAULT 0,
+                  mistake_id TEXT DEFAULT NULL,
+                  added_at TEXT NOT NULL,
+                  PRIMARY KEY (bucket, question_id)
+                ) STRICT;
+                INSERT INTO cart_items_v5 (bucket, question_id, section_name, score, sort_order, mistake_id, added_at)
+                  SELECT CASE WHEN mistake_id IS NOT NULL THEN 'mistake' ELSE 'bank' END,
+                    question_id, section_name, score, sort_order, mistake_id, added_at FROM cart_items;
+                DROP TABLE cart_items;
+                ALTER TABLE cart_items_v5 RENAME TO cart_items;
+              `)
+            }
+            const paperCols = new Set(all('PRAGMA table_info(papers)').map(c => c.name))
+            if (!paperCols.has('bucket')) {
+              db.exec("ALTER TABLE papers ADD COLUMN bucket TEXT NOT NULL DEFAULT 'bank';")
+              db.exec("UPDATE papers SET bucket = 'mistake' WHERE student_id IS NOT NULL OR mode = 'review';")
+            }
+          }
+          db.exec(v5ExtensionSchema)
+          const stuCols = new Set(all('PRAGMA table_info(students)').map(c => c.name))
+          if (!stuCols.has('ai_report')) db.exec("ALTER TABLE students ADD COLUMN ai_report TEXT NOT NULL DEFAULT '';")
+          if (!stuCols.has('ai_report_at')) db.exec("ALTER TABLE students ADD COLUMN ai_report_at TEXT NOT NULL DEFAULT '';")
+          db.exec('PRAGMA user_version = 6;')
         })
       } finally {
         db.exec('PRAGMA foreign_keys = ON;')
@@ -303,6 +376,15 @@ export function openNotebook(file) {
     run('INSERT OR IGNORE INTO images VALUES (?, ?, ?, ?, ?)', id, mediaType, width, height, data)
     return id
   }
+  function gcOrphanImages() {
+    run(`DELETE FROM images WHERE id NOT IN (
+      SELECT image FROM sources WHERE image IS NOT NULL
+      UNION
+      SELECT student_work_image FROM mistake_records WHERE student_work_image IS NOT NULL
+      UNION
+      SELECT image FROM mistake_reviews WHERE image IS NOT NULL
+    )`)
+  }
   function insertSource(id, input, photo, number = '', session = null, message = null, created = new Date().toISOString()) {
     const note = text(input.note, 2000, '来源备注')
     const region = input.region == null ? null : rectangle(input.region)
@@ -316,7 +398,7 @@ export function openNotebook(file) {
       if (input.chapter !== null && input.chapter !== '') checkChapter(input.chapter)
       next.chapter = input.chapter || null
     }
-    for (const key of ['autoChapter', 'tags', 'answer', 'analysis', 'redrawDirtyDiagrams']) {
+    for (const key of ['autoChapter', 'tags', 'answer', 'analysis', 'redrawDirtyDiagrams', 'enableErrorNotebook']) {
       if (typeof input[key] === 'boolean') next[key] = input[key]
     }
     if (input.modelProvider !== undefined || input.modelId !== undefined) {
@@ -353,14 +435,12 @@ export function openNotebook(file) {
     const tagList = Array.isArray(tags) ? tags.map(t => String(t).trim()).filter(Boolean) : []
     const candidates = new Map()
 
-    // 1. Always check exact normalized stem match across the entire bank (fast indexed lookup)
     if (norm) {
       for (const r of all('SELECT * FROM questions WHERE stem_norm = ? LIMIT 10', norm)) {
         candidates.set(r.id, { row: r, similarity: 1, exact: true })
       }
     }
 
-    // 2. Narrow scope by chapter / chapter_label / tags / keyword for fuzzy near-duplicate matching
     const scoped = all(`SELECT q.* FROM questions q
       WHERE (? = 0 OR q.chapter IS NULL)
       AND (? IS NULL OR q.chapter = ?)
@@ -443,6 +523,9 @@ export function openNotebook(file) {
     return groups
   }
 
+  const paperStore = createPaperStore({ all, one, run, transaction, decode })
+  const mistakeStore = createMistakeStore({ all, one, run, transaction, decode, savePhoto, gcOrphanImages })
+
   return {
     close: () => db.close(),
     overview,
@@ -500,7 +583,6 @@ export function openNotebook(file) {
       return transaction(() => {
         const root = folder(id)
         if (!root) throw new NotebookError('目录已不存在。')
-        // Collect root + all descendant folder ids
         const allFolders = all('SELECT id, parent, depth FROM folders')
         const toDelete = new Set([root.id])
         let grew = true
@@ -513,7 +595,6 @@ export function openNotebook(file) {
             }
           }
         }
-        // Move any questions inside deleted chapters to 未归类 (preserving all questions!)
         let movedQuestions = 0
         for (const fid of toDelete) {
           const affected = all('SELECT id FROM questions WHERE chapter = ? ORDER BY rowid', fid)
@@ -523,12 +604,10 @@ export function openNotebook(file) {
             movedQuestions++
           }
         }
-        // Clear preferences.chapter if deleted
         const curPrefs = settings()
         if (curPrefs.chapter && toDelete.has(curPrefs.chapter)) {
           savePreferences({ chapter: null })
         }
-        // Delete deepest folders first to satisfy parent foreign key
         const ordered = allFolders.filter(f => toDelete.has(f.id)).sort((a, b) => b.depth - a.depth)
         for (const f of ordered) {
           run('DELETE FROM folders WHERE id = ?', f.id)
@@ -538,23 +617,39 @@ export function openNotebook(file) {
     },
     clearAll() {
       return transaction(() => {
-        db.exec('DELETE FROM sources; DELETE FROM images; DELETE FROM questions; DELETE FROM folders;')
+        db.exec(`
+          DELETE FROM mistake_reviews;
+          DELETE FROM mistake_records;
+          DELETE FROM students;
+          DELETE FROM classes;
+          DELETE FROM paper_items;
+          DELETE FROM papers;
+          DELETE FROM cart_items;
+          DELETE FROM sources;
+          DELETE FROM images;
+          DELETE FROM questions;
+          DELETE FROM folders;
+        `)
         const cur = settings()
         savePreferences({ ...cur, chapter: null })
       })
     },
-    search({ chapter = null, uncategorized = false, book = null, subject = null, q = '', tag = '', type = '', review = false, reviewState = '', hasAnswer = '', hasAnalysis = '', hasTags = '', limit = 40, offset = 0 }) {
+    search({ chapter = null, uncategorized = false, book = null, subject = null, q = '', tag = '', type = '', review = false, reviewState = '', hasAnswer = '', hasAnalysis = '', hasTags = '', origin = 'all', sort = 'recent', minMistakes = 0, limit = 40, offset = 0 }) {
       const needle = text(q, 160, '搜索').toLowerCase()
       const chosenTag = text(tag, 40, '知识点')
       const chosenType = text(type, 40, '题型')
       const resolvedReview = reviewState || (review ? 'pending' : 'all')
+      const resolvedOrigin = ['intake', 'ai_generated'].includes(origin) ? origin : 'all'
       const onlyUncat = uncategorized ? 1 : 0
       const chFilter = onlyUncat ? null : chapter
       const bkFilter = onlyUncat ? null : book
       const sbFilter = onlyUncat ? null : subject
+      const orderClause = sort === 'mistakes' ? 'mistakeCount DESC, q.rowid DESC' : 'q.rowid DESC'
+      const minM = Math.max(0, Number(minMistakes) || 0)
       if (!Number.isInteger(limit) || limit < 1 || limit > 100 || !Number.isInteger(offset) || offset < 0) throw new NotebookError('分页参数无效。')
       return all(`SELECT q.*,
-          src.image AS srcImage, src.region AS srcRegion, img.width AS srcWidth, img.height AS srcHeight
+          src.image AS srcImage, src.region AS srcRegion, img.width AS srcWidth, img.height AS srcHeight,
+          (SELECT count(*) FROM mistake_records mr WHERE mr.question_id = q.id) AS mistakeCount
         FROM questions q
         LEFT JOIN folders ch ON ch.id = q.chapter
         LEFT JOIN folders bk ON bk.id = ch.parent
@@ -573,9 +668,11 @@ export function openNotebook(file) {
         AND (? = '' OR ? = 'all' OR (? = 'yes' AND json_extract(q.body,'$.answer') != '') OR (? = 'no' AND json_extract(q.body,'$.answer') = ''))
         AND (? = '' OR ? = 'all' OR (? = 'yes' AND json_extract(q.body,'$.analysis') != '') OR (? = 'no' AND json_extract(q.body,'$.analysis') = ''))
         AND (? = '' OR ? = 'all' OR (? = 'yes' AND json_array_length(q.body,'$.tags') > 0) OR (? = 'no' AND json_array_length(q.body,'$.tags') = 0))
+        AND (? = 'all' OR (? = 'ai_generated' AND json_extract(q.body,'$.origin') = 'ai_generated') OR (? = 'intake' AND coalesce(json_extract(q.body,'$.origin'), 'intake') != 'ai_generated'))
+        AND (? = 0 OR (SELECT count(*) FROM mistake_records mr2 WHERE mr2.question_id = q.id) >= ?)
         AND instr(lower(('#' || printf('%03d', q.seq)) || ' ' || q.seq || ' ' || q.number || ' ' || q.chapter_label || ' ' || q.tags_text || ' ' || json_extract(q.body,'$.title') || ' ' ||
           json_extract(q.body,'$.stem')), ?) > 0
-        ORDER BY q.rowid DESC LIMIT ? OFFSET ?`,
+        ORDER BY ${orderClause} LIMIT ? OFFSET ?`,
       onlyUncat,
       chFilter, chFilter, bkFilter, bkFilter, sbFilter, sbFilter,
       resolvedReview, resolvedReview, resolvedReview,
@@ -583,10 +680,12 @@ export function openNotebook(file) {
       hasAnswer, hasAnswer, hasAnswer, hasAnswer,
       hasAnalysis, hasAnalysis, hasAnalysis, hasAnalysis,
       hasTags, hasTags, hasTags, hasTags,
+      resolvedOrigin, resolvedOrigin, resolvedOrigin,
+      minM, minM,
       needle, limit, offset)
         .map(entry => {
-          const { srcImage, srcRegion, srcWidth, srcHeight, ...qRow } = entry
-          const { id, seq, code, chapter: scope, chapter_label, number, title, stem, type: qType, tags, review: pending, answer, analysis, figures, diagrams, created } = decode(qRow)
+          const { srcImage, srcRegion, srcWidth, srcHeight, mistakeCount, ...qRow } = entry
+          const { id, seq, code, chapter: scope, chapter_label, number, title, stem, type: qType, tags, review: pending, answer, analysis, figures, diagrams, origin: qOrigin, difficulty, parentQuestionId, created } = decode(qRow)
           const previewSource = srcImage ? {
             image: srcImage,
             width: srcWidth,
@@ -599,6 +698,10 @@ export function openNotebook(file) {
             figures: figures ?? [],
             diagrams: diagrams ?? [],
             figureCount: (figures?.length ?? 0) + (diagrams?.length ?? 0),
+            mistakeCount: Number(mistakeCount) || 0,
+            origin: qOrigin === 'ai_generated' ? 'ai_generated' : 'intake',
+            difficulty: difficulty || '',
+            parentQuestionId: parentQuestionId || null,
             previewSource,
             created,
           }
@@ -638,7 +741,17 @@ export function openNotebook(file) {
       const selected = row(id)
       if (!selected) throw new NotebookError('找不到这道题。')
       const decoded = decode(selected)
-      return { ...decoded, diagrams: decoded.diagrams ?? [], chapterLabel: selected.chapter_label, sources: sourcesFor(id) }
+      const mistakeCount = one('SELECT count(*) AS c FROM mistake_records WHERE question_id = ?', id)?.c || 0
+      return {
+        ...decoded,
+        origin: decoded.origin === 'ai_generated' ? 'ai_generated' : 'intake',
+        difficulty: decoded.difficulty || '',
+        parentQuestionId: decoded.parentQuestionId || null,
+        diagrams: decoded.diagrams ?? [],
+        chapterLabel: selected.chapter_label,
+        mistakeCount: Number(mistakeCount),
+        sources: sourcesFor(id),
+      }
     },
     deleteQuestion(id) {
       return transaction(() => {
@@ -646,6 +759,7 @@ export function openNotebook(file) {
         if (!current) throw new NotebookError('找不到这道题。')
         run('DELETE FROM sources WHERE question = ?', id)
         run('DELETE FROM questions WHERE id = ?', id)
+        gcOrphanImages()
       })
     },
     saveBatch({ chapter = null, request, questions, session = null, message = null, allowDuplicate = false }) {
@@ -684,12 +798,10 @@ export function openNotebook(file) {
           const body = content(input, undefined, image)
           const stemNorm = normalizeStem(body.stem)
 
-          // Duplicate guard: check exact normalized stem match across bank before inserting
           if (!allowDuplicate && stemNorm.length >= 8) {
             const dup = one('SELECT id, seq, chapter, chapter_label, body FROM questions WHERE stem_norm = ? LIMIT 1', stemNorm)
             if (dup) {
               const dupDecoded = decode(dup)
-              // Append as additional source record instead of creating a duplicate row
               insertSource(dup.id, { note: input.note || '重复录题自动合并', region: input.region }, image, number, session, message, created)
               saved.push({
                 id: dup.id, seq: dup.seq, code: formatCode(dup.seq),
@@ -740,24 +852,45 @@ export function openNotebook(file) {
       })
     },
     image: id => one('SELECT mediaType, width, height, data FROM images WHERE id = ?', id),
+    gcOrphanImages: () => transaction(() => gcOrphanImages()),
     backup() {
       return transaction(() => ({
-        format: 'dsh-question-bank', version: 1, preferences: settings(),
+        format: 'dsh-question-bank', version: 2, preferences: settings(),
         folders: overview().folders,
         questions: all('SELECT * FROM questions ORDER BY rowid'),
         images: all('SELECT * FROM images ORDER BY rowid')
           .map(image => ({ ...image, data: Buffer.from(image.data).toString('base64') })),
         sources: all('SELECT * FROM sources ORDER BY rowid'),
+        cart_items: all('SELECT * FROM cart_items ORDER BY sort_order, rowid'),
+        papers: all('SELECT * FROM papers ORDER BY rowid'),
+        paper_items: all('SELECT * FROM paper_items ORDER BY sort_order, rowid'),
+        classes: all('SELECT * FROM classes ORDER BY rowid'),
+        students: all('SELECT * FROM students ORDER BY rowid'),
+        mistake_records: all('SELECT * FROM mistake_records ORDER BY rowid'),
+        mistake_reviews: all('SELECT * FROM mistake_reviews ORDER BY rowid'),
       }), 'DEFERRED')
     },
     restore(snapshot, { allowReplace = true } = {}) {
-      if (!['dsh-question-bank', 'dsh-error-notebook'].includes(snapshot?.format) || snapshot.version !== 1
+      if (!['dsh-question-bank', 'dsh-error-notebook'].includes(snapshot?.format) || ![1, 2].includes(snapshot.version)
         || !['folders', 'questions', 'images', 'sources'].every(key => Array.isArray(snapshot[key]))) {
         throw new NotebookError('无法读取此版本的题库备份。')
       }
       transaction(() => {
         if (!allowReplace && one('SELECT 1 FROM folders LIMIT 1')) throw new NotebookError('题库已有数据。')
-        db.exec('DELETE FROM sources; DELETE FROM images; DELETE FROM questions; DELETE FROM settings; DELETE FROM folders;')
+        db.exec(`
+          DELETE FROM mistake_reviews;
+          DELETE FROM mistake_records;
+          DELETE FROM students;
+          DELETE FROM classes;
+          DELETE FROM paper_items;
+          DELETE FROM papers;
+          DELETE FROM cart_items;
+          DELETE FROM sources;
+          DELETE FROM images;
+          DELETE FROM questions;
+          DELETE FROM settings;
+          DELETE FROM folders;
+        `)
         for (const node of snapshot.folders) {
           const parent = node.parent === null ? null : folder(node.parent)
           if ((node.parent !== null && !parent) || node.depth !== (parent ? parent.depth + 1 : 0) || node.depth > 2) {
@@ -799,8 +932,71 @@ export function openNotebook(file) {
         for (const id of figureQuestions) {
           if (!sourced.has(id)) throw new NotebookError('备份中的附图缺少原图。')
         }
-        savePreferences(snapshot.preferences ?? {})
+        // Restore optional v2 extension tables
+        if (Array.isArray(snapshot.classes)) {
+          for (const c of snapshot.classes) {
+            run('INSERT INTO classes (id, name, grade, archived, created) VALUES (?, ?, ?, ?, ?)',
+              text(c.id, 80, '班级编号', true), text(c.name, 80, '班级名称', true), text(c.grade ?? '', 40, '年级'),
+              c.archived ? 1 : 0, text(c.created, 40, '创建时间', true))
+          }
+        }
+        if (Array.isArray(snapshot.students)) {
+          for (const s of snapshot.students) {
+            run('INSERT INTO students (id, class_id, name, code, note, ai_report, ai_report_at, archived, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+              text(s.id, 80, '学生编号', true), s.class_id || null, text(s.name, 60, '学生姓名', true),
+              text(s.code ?? '', 40, '学号'), text(s.note ?? '', 500, '备注'),
+              text(s.ai_report ?? '', 12000, '学情评价'), text(s.ai_report_at ?? '', 40, '评价时间'),
+              s.archived ? 1 : 0, text(s.created, 40, '创建时间', true))
+          }
+        }
+        if (Array.isArray(snapshot.papers)) {
+          for (const p of snapshot.papers) {
+            const bkt = p.bucket === 'mistake' ? 'mistake' : 'bank'
+            run('INSERT INTO papers (id, bucket, title, subtitle, mode, student_id, config, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+              text(p.id, 80, '试卷编号', true), bkt, text(p.title, 180, '试卷标题', true), text(p.subtitle ?? '', 200, '副标题'),
+              text(p.mode ?? 'blank', 20, '模式'), p.student_id || null,
+              typeof p.config === 'string' ? p.config : JSON.stringify(p.config ?? {}),
+              text(p.created, 40, '创建时间', true), text(p.updated || p.created, 40, '更新时间', true))
+          }
+        }
+        if (Array.isArray(snapshot.paper_items)) {
+          for (const pi of snapshot.paper_items) {
+            run('INSERT INTO paper_items (id, paper_id, question_id, section_name, score, sort_order, mistake_id) VALUES (?, ?, ?, ?, ?, ?, ?)',
+              text(pi.id, 80, '明细编号', true), pi.paper_id, pi.question_id,
+              text(pi.section_name ?? '', 40, '题型分组'), Number(pi.score) || 0, Number(pi.sort_order) || 0, pi.mistake_id || null)
+          }
+        }
+        if (Array.isArray(snapshot.cart_items)) {
+          for (const ci of snapshot.cart_items) {
+            const bkt = ci.bucket === 'mistake' ? 'mistake' : (ci.mistake_id ? 'mistake' : 'bank')
+            run('INSERT INTO cart_items (bucket, question_id, section_name, score, sort_order, mistake_id, added_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+              bkt, ci.question_id, text(ci.section_name ?? '', 40, '题型分组'), Number(ci.score) || 0,
+              Number(ci.sort_order) || 0, ci.mistake_id || null, text(ci.added_at, 40, '加入时间', true))
+          }
+        }
+        if (Array.isArray(snapshot.mistake_records)) {
+          for (const m of snapshot.mistake_records) {
+            run(`INSERT INTO mistake_records (id, student_id, question_id, paper_id, exam_label, error_type, diagnosis,
+              student_work_image, student_work_region, mastery, wrong_count, review_stage, next_review_at, occurred_at, updated)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            text(m.id, 80, '错题编号', true), m.student_id, m.question_id, m.paper_id || null,
+            text(m.exam_label ?? '', 120, '考试名称'), text(m.error_type ?? '', 40, '错因分类'), text(m.diagnosis ?? '', 2000, '错因诊断'),
+            m.student_work_image || null, typeof m.student_work_region === 'string' ? m.student_work_region : JSON.stringify(m.student_work_region ?? null),
+            m.mastery || 'new', Number(m.wrong_count) || 1, Number(m.review_stage) || 0,
+            m.next_review_at || null, text(m.occurred_at, 40, '发生时间', true), text(m.updated || m.occurred_at, 40, '更新时间', true))
+          }
+        }
+        if (Array.isArray(snapshot.mistake_reviews)) {
+          for (const rv of snapshot.mistake_reviews) {
+            run('INSERT INTO mistake_reviews (id, mistake_id, outcome, note, image, created) VALUES (?, ?, ?, ?, ?, ?)',
+              text(rv.id, 80, '打卡编号', true), rv.mistake_id, rv.outcome, text(rv.note ?? '', 1000, '备注'),
+              rv.image || null, text(rv.created, 40, '打卡时间', true))
+          }
+        }
+        if (snapshot.preferences && typeof snapshot.preferences === 'object') savePreferences(snapshot.preferences)
       })
     },
+    ...paperStore,
+    ...mistakeStore,
   }
 }

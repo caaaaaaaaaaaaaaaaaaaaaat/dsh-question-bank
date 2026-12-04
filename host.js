@@ -4,6 +4,8 @@ import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { NotebookError, openNotebook, sanitizeSvg } from './store.js'
+import { handlePaperAction, registerPaperStaticRoutes, registerPaperTools } from './host/paper-routes.js'
+import { buildDualTrackIntakePrompt, handleMistakeAction, registerMistakeStaticRoutes, registerMistakeTools } from './host/mistake-routes.js'
 
 let sharpLoader
 function getSharp() {
@@ -206,6 +208,9 @@ const questionInput = object({
   answer: str('参考答案，只在偏好开启或老师本次要求时填写。'),
   analysis: str('参考解析，只在偏好开启或老师本次要求时填写。'),
   review: str('只写实际疑点，例如 右下角条件模糊，或已重绘矢量图请核对。可确认时留空。'),
+  origin: str('题目来源：拍照录入填 "intake"（默认）；由 AI 原创或变式生成的新题务必填 "ai_generated"。'),
+  difficulty: str('AI 生成题相对难度：easy（降难基础）、same（同难变式）、hard（拔高拓展），普通录题留空。'),
+  parentQuestionId: str('若是基于题库某道原题生成的变式题，填入该原题的 id。'),
 }, ['number', 'stem'])
 const savedShape = object({
   id: str('题目编号'), seq: int('章节内递增序号'), code: str('格式化编号如 #001'),
@@ -226,7 +231,7 @@ function directMessages(session) {
   return messages
 }
 
-function registerTools(ctx, store, previewedSessions) {
+function registerTools(ctx, store, previewedSessions, autoCartSessions) {
   const register = (toolName, description, parameters, schema, execute, present, customRender) => ctx.tools.register({
     name: toolName, description, parameters,
     execute,
@@ -444,6 +449,10 @@ function registerTools(ctx, store, previewedSessions) {
         request: `${session.id}/${latest.seq}`, session: session.id, message: String(message.seq),
         questions, allowDuplicate: Boolean(args.allowDuplicate),
       })
+      if (autoCartSessions?.has(session.id) && saved.length) {
+        const targetBucket = autoCartSessions.get(session.id) || 'bank'
+        try { store.cartAdd({ bucket: targetBucket, questionIds: saved.map(q => q.id) }) } catch {}
+      }
       const names = new Map(overview.folders.map(folder => [folder.id, folder.name]))
       return saved.map(question => ({
         id: question.id,
@@ -498,6 +507,9 @@ function registerTools(ctx, store, previewedSessions) {
       store.update(id, patch)
       return JSON.stringify(store.question(id))
     })
+
+  registerPaperTools({ register, store, str, int, boolean, array, object })
+  registerMistakeTools({ register, store, ctx, directMessages, toNormalizedBox, str, int, boolean, array, object, rect })
 }
 
 function respond(res, status, value) {
@@ -531,7 +543,7 @@ async function readJson(req, max) {
   }
 }
 
-function registerRoutes(ctx, store, directory) {
+function registerRoutes(ctx, store, directory, autoCartSessions) {
   let workspacePending
   const submitted = new Set()
 
@@ -618,7 +630,7 @@ function registerRoutes(ctx, store, directory) {
 
   const visionErrorPattern = /不支持.{0,12}(图片|图像|视觉|识图)|无法(查看|读取|识别|看到|解析|处理|接收).{0,12}(图片|图像)|看不到.{0,8}(图片|图像)|不能.{0,8}(看图|识图|识别图片)|缺少.{0,8}(视觉|图片)能力|未开启.{0,8}图片|image[_\s-]?url|does not support.{0,20}image|not support.{0,20}(image|vision|multimodal)|cannot (see|view|read|process|inspect).{0,16}image|unsupported.{0,16}(image|media|modality)|invalid.{0,16}image/i
 
-  function inspectSessionOutcome(sessionId) {
+  function inspectSessionOutcome(sessionId, { maxText = 400 } = {}) {
     const session = submitted.has(sessionId) && ctx.get('sessions')?.get(sessionId)
     if (!session) return { ended: !submitted.has(sessionId), visionError: false, sessionError: '', assistantText: '' }
     let ended = false
@@ -648,7 +660,7 @@ function registerRoutes(ctx, store, directory) {
       ended,
       visionError,
       sessionError: sessionError.slice(0, 400),
-      assistantText: assistantText.slice(0, 400),
+      assistantText: assistantText.slice(0, maxText),
     }
   }
 
@@ -688,14 +700,24 @@ function registerRoutes(ctx, store, directory) {
     const numbers = String(input.numbers ?? '').trim()
     if (numbers && !/^\d+(?:[、,，\s]+\d+)*$/.test(numbers)) throw new NotebookError('请用逗号分隔题号，例如 3，5。')
     const note = String(input.note ?? '').trim().slice(0, 1000)
+    let linkedStudent = null
+    if (input.studentId) {
+      const ov = store.studentOverview()
+      linkedStudent = ov.students.find(s => s.id === input.studentId) || null
+      if (!linkedStudent) throw new NotebookError('所选学生档案不存在，请刷新后重试。')
+    }
+    const examLabel = String(input.examLabel ?? '').trim().slice(0, 120)
+    const onlyWrong = input.onlyWrong !== false
     const controller = ctx.get('sessionController')
     const workspace = await ensureWorkspace()
     const { sessionId } = await controller.create({ workspaceId: workspace.id, agentPreset: 'question-bank-intake' })
     const { agent } = await controller.resolveAgent(sessionId)
     await applySessionModel(agent, preferences)
-    agent.ctx.tools.restrict({ allow: ['qbank_context', 'qbank_check_duplicates', 'qbank_preview_crop', 'qbank_save'] })
+    const allowedTools = ['qbank_context', 'qbank_check_duplicates', 'qbank_preview_crop', 'qbank_save']
+    if (linkedStudent) allowedTools.push('qbank_record_mistakes')
+    agent.ctx.tools.restrict({ allow: allowedTools })
     submitted.add(sessionId)
-    const title = (chapter ? chapter.name : 'AI 自动归类') + ' · ' + (numbers ? '第 ' + numbers + ' 题' : '智能录题')
+    const title = (linkedStudent ? linkedStudent.name + ' 错题 · ' : '') + (chapter ? chapter.name : 'AI 自动归类') + ' · ' + (numbers ? '第 ' + numbers + ' 题' : '智能录题')
     await controller.rename({ sessionId, title })
     const chapterInstruction = chapter
       ? '目标章节已手动指定为「' + chapter.name + '」，调用 qbank_save 时请传入 chapter="' + chapter.id + '"。'
@@ -714,11 +736,14 @@ function registerRoutes(ctx, store, directory) {
       numbers ? '仅收录原卷第 ' + numbers + ' 题。' : '收录图片中的全部题目。',
       ...[['tags','推荐知识点'],['answer','生成答案'],['analysis','生成解析'],['figures','框选附图']].map(([key,label]) => label + '：' + (input[key] === true ? '是' : '否')),
       ...(note ? ['补充说明：' + note] : []),
+      ...(linkedStudent ? [buildDualTrackIntakePrompt({ student: linkedStudent, examLabel, onlyWrong })] : []),
       cropGuide,
-      '抗干扰要求：照片可能存在倾斜、阴影、学生手写作答、红笔批改或边缘注释。请忽略所有学生手写痕迹，只忠实还原原始印刷题干与选项；若笔迹遮挡导致个别符号无法确认，用【待核对】标出并在 review 中说明。',
+      '抗干扰要求：照片可能存在倾斜、阴影、学生手写作答、红笔批改或边缘注释。母题题干请忽略所有学生手写痕迹，只忠实还原原始印刷题干与选项；若笔迹遮挡导致个别符号无法确认，用【待核对】标出并在 review 中说明。',
       diagramInstruction,
-      '执行步骤：1）先调用 qbank_context 查看现有目录与图片；2）调用 qbank_check_duplicates 按目标章节/章节标签/知识点查重；3）若存在需要原图裁切的带图题，合并调用一次 qbank_preview_crop 核对并修正红框坐标；4）调用 qbank_save 提交结构化题目。',
-      '每题务必填写简明中文标题 title 和题型 type，公式用 LaTeX。最后简短汇报保存的编号、是否命中重复题以及配图方式（原图精裁 / SVG 重绘）。',
+      linkedStudent
+        ? '执行步骤：1）先调用 qbank_context 查看现有目录与图片；2）调用 qbank_check_duplicates 按目标章节/章节标签/知识点查重；3）若存在需要原图裁切的带图题，合并调用一次 qbank_preview_crop 核对并修正红框坐标；4）调用 qbank_save 提交结构化母题；5）立即调用 qbank_record_mistakes 将返回的题目 id 连同错因类型、错因诊断和学生手写区域登记到该学生错题本。'
+        : '执行步骤：1）先调用 qbank_context 查看现有目录与图片；2）调用 qbank_check_duplicates 按目标章节/章节标签/知识点查重；3）若存在需要原图裁切的带图题，合并调用一次 qbank_preview_crop 核对并修正红框坐标；4）调用 qbank_save 提交结构化题目。',
+      '每题务必填写简明中文标题 title 和题型 type，公式用 LaTeX。最后简短汇报保存的编号、是否命中重复题、配图方式' + (linkedStudent ? '以及学生错因分析结果。' : '（原图精裁 / SVG 重绘）。'),
     ].join('\n')
     try {
       await controller.prompt({ sessionId, mode: 'queue', requestId: randomUUID(), content: [
@@ -792,9 +817,93 @@ function registerRoutes(ctx, store, directory) {
     return { sessionId, title }
   }
 
+  async function startQuestionGenerator(input) {
+    const count = Math.min(8, Math.max(1, Number(input.count) || 2))
+    const difficulty = ['easy', 'same', 'hard'].includes(input.difficulty) ? input.difficulty : 'same'
+    const diffLabels = {
+      easy: '降低难度（基础巩固，拆解步骤、减小计算量、条件更直接）',
+      same: '保持相近难度（同考点举一反三、更换数据与情境，避免死记答案）',
+      hard: '增大难度（拔高拓展，增加综合条件、易错陷阱或分类讨论）',
+    }
+    const qType = String(input.type ?? '').trim().slice(0, 40)
+    const extraTags = Array.isArray(input.tags)
+      ? input.tags.map(t => String(t).trim()).filter(Boolean).slice(0, 12)
+      : String(input.tags ?? '').split(/[，、,]/).map(t => t.trim()).filter(Boolean).slice(0, 12)
+    const instruction = String(input.instruction ?? '').trim().slice(0, 1000)
+    const includeAnswer = input.answer !== false
+    const includeAnalysis = input.analysis !== false
+    const includeDiagram = Boolean(input.diagram)
+    const addToCart = Boolean(input.addToCart)
+
+    let parentQ = null
+    if (input.parentQuestionId) {
+      parentQ = store.question(input.parentQuestionId)
+    }
+    const targetChapterId = input.chapter !== undefined
+      ? (input.chapter || null)
+      : (parentQ?.chapter ?? null)
+    const folders = store.overview().folders
+    const targetChapterNode = targetChapterId ? folders.find(f => f.id === targetChapterId && f.depth === 2) : null
+    if (!parentQ && !targetChapterNode && !extraTags.length && !qType && !instruction) {
+      throw new NotebookError('请至少选择参考原题、目标章节、题型、知识点或填写出题要求。')
+    }
+
+    const controller = ctx.get('sessionController')
+    const workspace = await ensureWorkspace()
+    const { sessionId } = await controller.create({ workspaceId: workspace.id, agentPreset: 'question-bank-intake' })
+    const { agent } = await controller.resolveAgent(sessionId)
+    await applySessionModel(agent, store.overview().preferences)
+    agent.ctx.tools.restrict({ allow: ['qbank_context', 'qbank_preview_svg', 'qbank_save'] })
+    submitted.add(sessionId)
+    if (addToCart) autoCartSessions?.set(sessionId, input.cartBucket === 'mistake' ? 'mistake' : 'bank')
+
+    const title = parentQ
+      ? 'AI 变式出题 · ' + (parentQ.code || '') + ' ' + (parentQ.title || '变式').slice(0, 12)
+      : 'AI 智能出题 · ' + (qType || extraTags[0] || targetChapterNode?.name || '新题').slice(0, 14)
+    await controller.rename({ sessionId, title })
+
+    const chapterLine = targetChapterNode
+      ? `归属章节：填入 chapter="${targetChapterNode.id}"（${targetChapterNode.name}）。`
+      : '归属章节：先调用 qbank_context 查看目录，若能精准匹配现有章节则填入对应 id，否则 chapter 设为 "" 存入未归类。'
+
+    const prompt = [
+      `请你作为资深命题教师，原创生成 ${count} 道高质量练习题并直接调用 qbank_save 入库。`,
+      parentQ
+        ? `【参考母题（请据此举一反三出变式题，不要原样照抄）】\n原题型：${parentQ.type || '未指定'}\n原知识点：${(parentQ.tags || []).join('、') || '无'}\n原题干：\n${parentQ.stem}`
+        : '【按指定要求自由命题】',
+      chapterLine,
+      qType ? `目标题型：${qType}（每题 type 字段务必填写此题型）。` : (parentQ?.type ? `目标题型：保持与母题一致（${parentQ.type}）。` : '目标题型：根据内容选择合适题型（选择题/填空题/解答题等）。'),
+      `难度调控：${diffLabels[difficulty]}。`,
+      extraTags.length ? `结合/覆盖知识点：${extraTags.join('、')}（请有机融入题目条件，并写入每题的 tags 字段）。` : '',
+      instruction ? `老师补充要求：${instruction}` : '',
+      `参考答案：${includeAnswer ? '必须生成准确完整的参考答案填入 answer，并自行验算确保无误' : '留空'}。`,
+      `解题解析：${includeAnalysis ? '必须生成清晰的步骤解析填入 analysis' : '留空'}。`,
+      includeDiagram
+        ? '配图要求：若题目适合配几何图/数轴/函数图，可用标准白底黑线 SVG 写入 diagrams 字段（写入前调用 qbank_preview_svg 检查效果）；不需要配图时留空。'
+        : '配图要求：尽量命制纯文字/公式清晰表达的题目，diagrams 与 figures 均留空。',
+      '【重要元数据要求】调用 qbank_save 时，每道生成的题目必须设置：',
+      `- origin: "ai_generated"`,
+      `- difficulty: "${difficulty}"`,
+      ...(parentQ ? [`- parentQuestionId: "${parentQ.id}"`] : []),
+      '- number 依次填 "AI-1"、"AI-2"…；公式使用标准 LaTeX（$...$ 或 $$...$$）；allowDuplicate 设为 false。',
+      '生成并调用 qbank_save 后，简短汇报生成的题目编号与考点设计思路。',
+    ].filter(Boolean).join('\n')
+
+    try {
+      await controller.prompt({ sessionId, mode: 'queue', requestId: randomUUID(), content: [{ type: 'text', text: prompt }] }, new AbortController().signal)
+    } catch (error) {
+      throw new NotebookError('发起 AI 出题失败：' + (error.message ?? ''))
+    }
+    return { sessionId, title }
+  }
+
   const route = (path, handler) => ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: base + path, handler }), name + path)
+  const safeRead = rel => { try { return readFileSync(new URL(rel, import.meta.url)) } catch { return Buffer.from('') } }
   const style = readFileSync(new URL('./client/notebook.css', import.meta.url))
   const katex = readFileSync(new URL('./client/vendor/katex.min.js', import.meta.url))
+  const printCss = safeRead('./client/print.css')
+  const extPapersJs = safeRead('./client/ext-papers.js')
+  const extMistakesJs = safeRead('./client/ext-mistakes.js')
   route('/notebook.css', (_req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8' })
     res.end(style)
@@ -803,6 +912,8 @@ function registerRoutes(ctx, store, directory) {
     res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'X-Content-Type-Options': 'nosniff' })
     res.end(katex)
   })
+  registerPaperStaticRoutes({ route, allowLocal, respond, store, getSharp, katexScript: katex, printCss, extPapersJs, base })
+  registerMistakeStaticRoutes({ route, extMistakesJs })
   route('/image', (req, res) => {
     if (req.method !== 'GET' || !allowLocal(req)) return respond(res, 403, { error: '请在本机 DSH 中打开。' })
     const id = new URL(req.url, 'http://localhost').searchParams.get('id')
@@ -839,6 +950,13 @@ function registerRoutes(ctx, store, directory) {
         case 'aiRedrawStatus': {
           const outcome = inspectSessionOutcome(input.sessionId)
           result = { ...outcome, question: input.id ? store.question(input.id) : null }
+          break
+        }
+        case 'aiGenerate': result = await startQuestionGenerator(input); break
+        case 'aiGenerateStatus': {
+          const rows = store.intakeResults(input.sessionId)
+          const outcome = inspectSessionOutcome(input.sessionId)
+          result = { rows, ...outcome }
           break
         }
         case 'list': {
@@ -909,7 +1027,13 @@ function registerRoutes(ctx, store, directory) {
           result = store.overview()
           break
         }
-        default: return respond(res, 404, { error: '找不到题库操作。' })
+        default: {
+          const paperRes = handlePaperAction(action, input, store)
+          if (paperRes.handled) { result = paperRes.result; break }
+          const mistakeRes = await handleMistakeAction(action, input, { store, ctx, ensureWorkspace, applySessionModel, submitted, isSessionEnded, inspectSessionOutcome })
+          if (mistakeRes.handled) { result = mistakeRes.result; break }
+          return respond(res, 404, { error: '找不到题库操作。' })
+        }
       }
       respond(res, 200, { data: result ?? null })
     } catch (error) {
@@ -924,7 +1048,8 @@ export function apply(ctx) {
   const directory = join(home, 'plugins-data', name)
   const store = openNotebook(join(directory, 'question-bank.sqlite'))
   const previewedSessions = new Set()
-  ctx.on('dispose', () => { previewedSessions.clear(); store.close() })
-  registerTools(ctx, store, previewedSessions)
-  registerRoutes(ctx, store, directory)
+  const autoCartSessions = new Map()
+  ctx.on('dispose', () => { previewedSessions.clear(); autoCartSessions.clear(); store.close() })
+  registerTools(ctx, store, previewedSessions, autoCartSessions)
+  registerRoutes(ctx, store, directory, autoCartSessions)
 }

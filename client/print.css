@@ -1,0 +1,285 @@
+/* DSH 题库登记 — A4 试卷 / 错题巩固卷打印排版样式 */
+@page {
+  size: A4 portrait;
+  margin: 16mm 14mm 16mm 14mm;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background: #f1f5f9;
+  color: #111827;
+  font-family: "Songti SC", "SimSun", "Noto Serif SC", "Microsoft YaHei", system-ui, serif;
+  font-size: 14px;
+  line-height: 1.72;
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact;
+}
+
+.paper-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 20px;
+  background: #1e293b;
+  color: #f8fafc;
+  font-family: "Microsoft YaHei UI", system-ui, sans-serif;
+  font-size: 13px;
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.16);
+}
+.paper-toolbar-actions { display: flex; align-items: center; gap: 8px; }
+.paper-toolbar button {
+  appearance: none;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: 7px;
+  padding: 6px 14px;
+  background: rgba(255, 255, 255, 0.1);
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.paper-toolbar button.is-primary {
+  background: #3b6cf6;
+  border-color: #3b6cf6;
+}
+.paper-toolbar button:hover { filter: brightness(1.08); }
+
+.paper-sheet {
+  width: 210mm;
+  min-height: 297mm;
+  margin: 18px auto 32px;
+  padding: 16mm 15mm;
+  background: #ffffff;
+  box-shadow: 0 6px 28px rgba(15, 23, 42, 0.1);
+  border-radius: 4px;
+}
+
+.paper-header {
+  text-align: center;
+  padding-bottom: 12px;
+  margin-bottom: 16px;
+  border-bottom: 1.5px solid #1e293b;
+}
+.paper-title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: #0f172a;
+}
+.paper-subtitle {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: #475569;
+  font-family: "Microsoft YaHei UI", system-ui, sans-serif;
+}
+.paper-student-bar {
+  margin-top: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 18px;
+  font-size: 13px;
+  color: #1f2937;
+  font-family: "Microsoft YaHei UI", system-ui, sans-serif;
+}
+.paper-student-bar span { white-space: nowrap; }
+
+.paper-section {
+  margin-top: 14px;
+}
+.paper-section-title {
+  margin: 14px 0 8px;
+  padding: 3px 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: #0f172a;
+  font-family: "Microsoft YaHei UI", system-ui, sans-serif;
+  break-after: avoid;
+  page-break-after: avoid;
+}
+
+.paper-question {
+  margin: 0 0 14px;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.paper-q-head {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.paper-q-num {
+  font-weight: 700;
+  color: #0f172a;
+}
+.paper-q-score {
+  font-size: 12.5px;
+  color: #475569;
+  font-family: "Microsoft YaHei UI", system-ui, sans-serif;
+}
+.paper-q-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  font-family: "Microsoft YaHei UI", system-ui, sans-serif;
+  font-size: 11px;
+}
+.paper-pill {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid #cbd5e1;
+  color: #475569;
+  background: #f8fafc;
+}
+.paper-pill-warn {
+  border-color: #f59e0b;
+  color: #92400e;
+  background: #fffbeb;
+}
+
+.paper-stem {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.paper-figures {
+  margin-top: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 12px;
+}
+.paper-fig-img {
+  display: block;
+  max-width: 100%;
+  max-height: 58mm;
+  height: auto;
+  border: 1px solid #e2e8f0;
+  border-radius: 3px;
+  background: #ffffff;
+}
+.paper-fig-crop {
+  position: relative;
+  overflow: hidden;
+  border: 1px solid #e2e8f0;
+  border-radius: 3px;
+  background: #ffffff;
+  max-width: 100%;
+}
+.paper-fig-crop img {
+  display: block;
+  max-width: none;
+}
+
+.paper-mistake-box {
+  margin-top: 8px;
+  padding: 7px 10px;
+  border-left: 3px solid #d97706;
+  background: #fffbeb;
+  font-family: "Microsoft YaHei UI", system-ui, sans-serif;
+  font-size: 12.5px;
+  color: #78350f;
+}
+.paper-mistake-box strong { color: #92400e; }
+.paper-work-wrap {
+  margin-top: 6px;
+}
+.paper-work-wrap img {
+  max-width: 100%;
+  max-height: 44mm;
+  border: 1px dashed #d97706;
+  border-radius: 3px;
+}
+
+.paper-blank-space {
+  width: 100%;
+}
+.paper-blank-compact { height: 14mm; }
+.paper-blank-medium { height: 32mm; }
+.paper-blank-large { height: 54mm; }
+
+.paper-inline-sol {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 4px;
+  border: 1px solid #dbeafe;
+  background: #f8fbff;
+  font-size: 13px;
+}
+.paper-inline-sol-label {
+  font-weight: 700;
+  color: #1d4ed8;
+  font-family: "Microsoft YaHei UI", system-ui, sans-serif;
+  margin-right: 4px;
+}
+
+.paper-appendix {
+  margin-top: 22px;
+  padding-top: 14px;
+  border-top: 1.5px dashed #94a3b8;
+  break-before: page;
+  page-break-before: always;
+}
+.paper-appendix-title {
+  margin: 0 0 12px;
+  text-align: center;
+  font-size: 17px;
+  font-weight: 700;
+  color: #0f172a;
+}
+.paper-ans-item {
+  margin-bottom: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid #f1f5f9;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+.paper-ans-head {
+  font-weight: 700;
+  color: #0f172a;
+  margin-right: 6px;
+}
+.paper-ans-analysis {
+  margin-top: 3px;
+  color: #334155;
+  font-size: 13px;
+  white-space: pre-wrap;
+}
+
+.paper-math-display {
+  display: block;
+  margin: 6px 0;
+  text-align: center;
+}
+.paper-math-inline {
+  display: inline;
+}
+
+@media print {
+  html, body {
+    background: #ffffff !important;
+  }
+  .paper-toolbar {
+    display: none !important;
+  }
+  .paper-sheet {
+    width: auto;
+    min-height: auto;
+    margin: 0;
+    padding: 0;
+    box-shadow: none;
+    border-radius: 0;
+  }
+}
